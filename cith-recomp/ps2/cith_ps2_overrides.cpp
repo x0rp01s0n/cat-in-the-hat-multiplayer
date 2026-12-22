@@ -76,13 +76,13 @@ namespace
     constexpr uint32_t kVif1IsrStackTop   = 0x01E7FEF0u; // Dedicated 16 KiB ISR stack in unused gap
 
     // Untouched scratch memory above LEVEL.REL (0x01EA0000..0x01EAFFFF, 64 KiB):
-    //   0x01EA0000..0x01EA1FFF : Rotating temporary string buffer (64 x 128 B)
     //   0x01EA2000..0x01EA2FFF : Persistent FRONTEND native Menu / MenuItem / ComboData / string pool (4 KiB)
     //   0x01EA3000..0x01EA3FFF : Persistent PAUSEMENU native Menu / MenuItem / ComboData / string pool (4 KiB)
     //   0x01EA4000..0x01EA40FF : Registered host callback VAs for native MENU_ITEM_CALLBACK
-    constexpr uint32_t kTmpStrBase         = 0x01EA0000u;
-    constexpr uint32_t kTmpStrSlotSize     = 128u;
-    constexpr uint32_t kTmpStrSlotCount    = 64u;
+    //   0x01EA9000..0x01EAFDFF : Rotating temporary string buffer (44 x 640 B = 28160 B)
+    constexpr uint32_t kTmpStrBase         = 0x01EA9000u;
+    constexpr uint32_t kTmpStrSlotSize     = 640u;
+    constexpr uint32_t kTmpStrSlotCount    = 44u;
     constexpr uint32_t kFeMenuPoolBase     = 0x01EA2000u;
     constexpr uint32_t kFeMenuPoolSize     = 0x1000u;
     constexpr uint32_t kPmMenuPoolBase     = 0x01EA3000u;
@@ -166,6 +166,8 @@ namespace
     uint32_t g_pmRootMenuVa = 0u;
     uint32_t g_pmEditProfileRowVa = 0u;
     uint32_t g_pmLobbySettingsRowVa = 0u;
+    uint32_t g_pmSaveRowVa = 0u;
+    uint32_t g_pmHubRowVa = 0u;
     uint32_t g_pmLanguageMenuVa = 0u;
     uint32_t g_pmSoundMenuVa = 0u;
     uint32_t g_pmScreenAlignMenuVa = 0u;
@@ -366,6 +368,10 @@ namespace
     PS2Runtime::RecompiledFunction g_orig_DYNAM_PollDeathHeight = nullptr;
     PS2Runtime::RecompiledFunction g_orig_DYNAM_Update = nullptr;
     PS2Runtime::RecompiledFunction g_orig_HULLCOL_DoPlayerCollision = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_GOOBALLOON_TriggerTimer = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_MOVEDEVICE_CheckCollision = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_ROCKET_CheckCollision = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_HOOKLINE_CheckCollision = nullptr;
     PS2Runtime::RecompiledFunction g_orig_HULLCOL_DoSimplePlayerSwitchCollision = nullptr;
     PS2Runtime::RecompiledFunction g_orig_TELEPORTER_PollForUseRequest = nullptr;
     PS2Runtime::RecompiledFunction g_orig_SCRIPTS_PlayScriptNamed = nullptr;
@@ -399,7 +405,12 @@ namespace
     PS2Runtime::RecompiledFunction g_orig_PLAYERWEAPON_HandleEnemyPickupCollisions = nullptr;
     PS2Runtime::RecompiledFunction g_orig_SAVEGAME_Init = nullptr;
     PS2Runtime::RecompiledFunction g_orig_SAVEGAME_InitialScreen = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_SAVEGAME_CalculatePercentageComplete = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_CAMERA_GenerateMatrix = nullptr;
     bool g_skipAutoSavePrompt = false;
+    bool g_savedAutoSaveSuppressFlag = false;
+    uint32_t g_savedAutoSaveSuppressVal = 0u;
+    std::vector<uint32_t> g_cameraGenFrames;
     PS2Runtime::RecompiledFunction g_orig_HUB_UpdateStates = nullptr;
     PS2Runtime::RecompiledFunction g_orig_HUB_GalleryHandler = nullptr;
     PS2Runtime::RecompiledFunction g_orig_HUB_GalleryRender = nullptr;
@@ -682,6 +693,7 @@ namespace
         uint32_t port = 0u;
         uint32_t mode = 0u;
         bool isDialogue = false;
+        bool isSaveInitCancel = false;
         int houseSite = -1; // cith::StockHouseSite of a guest's House handler query
     };
     struct HookScriptsUpdateFrame
@@ -2268,14 +2280,33 @@ namespace
                 wr32(rdram, kVa_FRONTEND_ShowingItems, newMainItems);
         }
 
-        // 4. Native Language submenu + Options (Return / Sound / Display / Language / Controls) + Sound (6 rows)
-        g_feLanguageMenuVa = buildNativeLanguageSubmenu(g_fePool, rdram, g_feLangCaptionVas, optMenuVa,
-                                                        kVa_FRONTEND_InitMenu,
-                                                        kVa_FRONTEND_MenuHandler,
-                                                        kVa_FRONTEND_RenderMenu);
+        // 4. Native Language submenu (PAL multi-language discs only; NTSC ships English-only audio)
+        //    + Options (Return / Sound / Display [/ Language] / Controls) + Sound (6 rows)
+        g_feLanguageMenuVa = kPalVideo
+                                 ? buildNativeLanguageSubmenu(g_fePool, rdram, g_feLangCaptionVas, optMenuVa,
+                                                              kVa_FRONTEND_InitMenu,
+                                                              kVa_FRONTEND_MenuHandler,
+                                                              kVa_FRONTEND_RenderMenu)
+                                 : 0u;
         rewriteNativeOptionsMenu(g_fePool, rdram, optMenuVa, kVa_FRONTEND_OptItems,
                                  screenAlignMenuVa, g_feLanguageMenuVa, g_feControlsComboVa);
         expandNativeSoundMenu(g_fePool, rdram, soundMenuVa, kVa_FRONTEND_SoundItems);
+    }
+
+    void applyGuestPauseRowHiding(uint8_t *rdram)
+    {
+        if (pal_net_role() != 2)
+            return;
+        if (g_pmSaveRowVa != 0u)
+        {
+            wr32(rdram, g_pmSaveRowVa + 0x04u, kRowHidden);
+            wr32(rdram, g_pmSaveRowVa + 0x0Cu, 0u);
+        }
+        if (g_pmHubRowVa != 0u)
+        {
+            wr32(rdram, g_pmHubRowVa + 0x04u, kRowHidden);
+            wr32(rdram, g_pmHubRowVa + 0x0Cu, 0u);
+        }
     }
 
     void patchPauseMenuTree(uint8_t *rdram)
@@ -2294,6 +2325,8 @@ namespace
         g_pmRootMenuVa = menusBase;
         g_pmEditProfileRowVa = 0u;
         g_pmLobbySettingsRowVa = 0u;
+        g_pmSaveRowVa = 0u;
+        g_pmHubRowVa = 0u;
         g_pauseOwnsLobbySettings = false;
 
         // Expand or reuse hidden row 1 in Pause Root for "Edit Profile" (shown during active Co-op!)
@@ -2428,6 +2461,17 @@ namespace
                 wr8(rdram,  g_pmRootMenuVa + 0x04u, static_cast<uint8_t>(newCount));
                 if (kVa_PAUSEMENU_MainItems != 0u)
                     wr32(rdram, kVa_PAUSEMENU_MainItems, newItems);
+
+                for (uint32_t i = 0; i < newCount; ++i)
+                {
+                    const uint32_t rowVa = newItems + i * kMenuItemSize;
+                    const uint32_t target = rd32(rdram, rowVa + 0x0Cu);
+                    if (target == menusBase + 0x34u)
+                        g_pmSaveRowVa = rowVa;
+                    else if (target == menusBase + 0x68u)
+                        g_pmHubRowVa = rowVa;
+                }
+                applyGuestPauseRowHiding(rdram);
             }
         }
 
@@ -3936,6 +3980,11 @@ namespace
     {
         if (!rdram || kVa_LANGSEL_uLanguage == 0u)
             return;
+        if (!kPalVideo)
+        {
+            cith::bridge().activeLanguageGameIndex.store(0, std::memory_order_relaxed);
+            return;
+        }
         const uint16_t chosen = rd16(rdram, kVa_LANGSEL_uLanguage);
         const char *code = cith::languageCodeFromGameIndex(static_cast<int>(chosen));
         cith::bridge().activeLanguageGameIndex.store(static_cast<int>(chosen), std::memory_order_relaxed);
@@ -3953,7 +4002,12 @@ namespace
         const bool forceLangSel = shouldForceLangSel();
         if (ctx->pc == kVa_LANGSEL_SelectLanguage)
         {
-            if (!forceLangSel && cith::settings().hasSavedLanguage() && runtime)
+            if (!kPalVideo)
+            {
+                cith::bridge().activeLanguageGameIndex.store(0, std::memory_order_relaxed);
+                g_langselFrames.push_back(getRegU32(ctx, 31));
+            }
+            else if (!forceLangSel && cith::settings().hasSavedLanguage() && runtime)
             {
                 const int idx = cith::gameLanguageIndexFromCode(cith::settings().language.c_str());
                 if (idx >= 0)
@@ -4186,6 +4240,11 @@ namespace
                     if (const char *hp = std::getenv("CITH_PS2_HITCH_PROFILE"); hp && hp[0] != '\0' && std::strcmp(hp, "0") != 0)
                         g_hitchProfThread = std::thread(runHitchProfiler);
                 });
+            }
+            if (g_savedAutoSaveSuppressFlag && kVa_SAVEGAME_bAlwaysShowCompletionCutscene != 0u)
+            {
+                wr32(rdram, kVa_SAVEGAME_bAlwaysShowCompletionCutscene, g_savedAutoSaveSuppressVal);
+                g_savedAutoSaveSuppressFlag = false;
             }
             cith::bridge().guestPadPollSeq.fetch_add(1u, std::memory_order_relaxed);
             syncUiContextFlags(rdram);
@@ -4684,7 +4743,7 @@ namespace
         g_lstringsFrames.pop_back();
 
         const uint32_t retPtr = getRegU32(ctx, 2);
-        const std::string text = readGuestCString(rdram, retPtr, 128);
+        const std::string text = readGuestCString(rdram, retPtr, 512);
         if (text.empty())
             return;
         const std::string up = toUpperAscii(text);
@@ -4720,7 +4779,7 @@ namespace
             const uint8_t fontIdx = rdram[(kVa_STRING_Format + 0x24u) & PS2_RAM_MASK];
             const uint32_t strPtr = getRegU32(ctx, 4);
             const uint32_t len = getRegU32(ctx, 5);
-            if (fontIdx == 1u && strPtr >= 0x00100000u && strPtr < PS2_RAM_SIZE && len > 0u && len < 256u)
+            if (fontIdx == 1u && strPtr >= 0x00100000u && strPtr < PS2_RAM_SIZE && len > 0u && len < CITH_MENU_PROMPT_CAP)
             {
                 CithPromptResult tr{};
                 CithPs2TwoDPlacement dummyPl = CithPs2TwoDPlacement::Auto;
@@ -4842,7 +4901,7 @@ namespace
                 if (slotPl == CithPs2TwoDPlacement::Auto)
                     slotPl = g_activeHudLabelPlacement;
 
-                if (fontIdx == 1u && strPtr >= 0x00100000u && strPtr < PS2_RAM_SIZE && len > 0u && len < 256u)
+                if (fontIdx == 1u && strPtr >= 0x00100000u && strPtr < PS2_RAM_SIZE && len > 0u && len < CITH_MENU_PROMPT_CAP)
                 {
                     CithPromptResult tr{};
                     CithPs2TwoDPlacement housePl = CithPs2TwoDPlacement::Auto;
@@ -4886,7 +4945,7 @@ namespace
                     recordMenuRowAndSliderGeometry(rdram, finalStr, finalLen, tr);
                     recordSaveUiDraw(rdram, finalStr, finalLen);
                 }
-                else if (strPtr >= 0x00100000u && strPtr < PS2_RAM_SIZE && len > 0u && len < 256u)
+                else if (strPtr >= 0x00100000u && strPtr < PS2_RAM_SIZE && len > 0u && len < CITH_MENU_PROMPT_CAP)
                 {
                     recordSaveUiDraw(rdram, reinterpret_cast<const char *>(rdram + (strPtr & PS2_RAM_MASK)), len);
                 }
@@ -5231,6 +5290,12 @@ namespace
     {
         if (ctx->pc == kVa_PICKUP_Collect)
         {
+            if (cith::stockSyncCatInactive(rdram) || cith::stockSyncCatHeldDown(rdram))
+            {
+                setReturnU32(ctx, 0u);
+                ctx->pc = getRegU32(ctx, 31);
+                return;
+            }
             const uint32_t actor = getRegU32(ctx, 4);
             g_pickupCollectFrames.push_back({getRegU32(ctx, 31), actor, cith::stockSyncPickupBeforeCollect(rdram, actor)});
         }
@@ -6156,11 +6221,11 @@ namespace
 
     void hook_DYNAM_Update(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        // Xbox __wrap_sub_0007E810: a Down Cat skips the movement FSM (no gravity, no state
-        // changes, no falling-death poll). Its bubble flight runs in the collision slot below.
+        // Xbox __wrap_sub_0007E810: an inactive (bonus spectator/frozen) or Down Cat skips the movement FSM
+        // (no gravity, no state changes, no falling-death poll). A Down Cat's bubble flight runs in the collision slot.
         if (ctx->pc == kVa_DYNAM_Update)
         {
-            if (cith::stockSyncDownedCatFloats(rdram))
+            if (cith::stockSyncCatInactive(rdram) || cith::stockSyncDownedCatFloats(rdram))
             {
                 ctx->pc = getRegU32(ctx, 31);
                 return;
@@ -6173,12 +6238,19 @@ namespace
     }
 
     // Xbox __wrap_sub_0002D6D0 / __wrap_sub_0002D9F0: both Cat collision passes of
-    // UPDATE_PlayerUpdateCollisionAndPlayerDependentUpdate become the bubble flight. It runs
-    // after enemy, object and platform contacts, so their pushes never move a floating Cat.
+    // UPDATE_PlayerUpdateCollisionAndPlayerDependentUpdate are skipped while inactive (bonus spectator/frozen)
+    // and become the bubble flight while Down, so pushes never move an inactive or floating Cat.
     bool floatInCollisionSlot(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t entryVa)
     {
-        if (ctx->pc != entryVa || !runtime || !cith::stockSyncDownedCatFloats(rdram) ||
+        if (ctx->pc != entryVa || !runtime ||
             !callerIs(runtime, getRegU32(ctx, 31), kVa_UPDATE_PlayerUpdateCollisionAndPlayerDependentUpdate))
+            return false;
+        if (cith::stockSyncCatInactive(rdram))
+        {
+            ctx->pc = getRegU32(ctx, 31);
+            return true;
+        }
+        if (!cith::stockSyncDownedCatFloats(rdram))
             return false;
         cith::stockSyncFloatDownedCat(rdram, *runtime);
         ctx->pc = getRegU32(ctx, 31);
@@ -6199,6 +6271,59 @@ namespace
             return;
         if (g_orig_HULLCOL_DoSimplePlayerSwitchCollision)
             g_orig_HULLCOL_DoSimplePlayerSwitchCollision(rdram, ctx, runtime);
+    }
+
+    void hook_GOOBALLOON_TriggerTimer(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kVa_GOOBALLOON_TriggerTimer &&
+            callerIs(runtime, getRegU32(ctx, 31), kVa_GOOBALLOON_Update) &&
+            (cith::stockSyncCatInactive(rdram) || cith::stockSyncDownedCatFloats(rdram)))
+        {
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        if (g_orig_GOOBALLOON_TriggerTimer)
+            g_orig_GOOBALLOON_TriggerTimer(rdram, ctx, runtime);
+    }
+
+    void hook_MOVEDEVICE_CheckCollision(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kVa_MOVEDEVICE_CheckCollision &&
+            (cith::stockSyncCatInactive(rdram) || cith::stockSyncDownedCatFloats(rdram)))
+        {
+            if (kVa_DYNAMJUMP_bMidAirJumpAvailable != 0u)
+                wr32(rdram, kVa_DYNAMJUMP_bMidAirJumpAvailable, 0u);
+            if (kVa_MOVEDEVICE_pCollidedWith != 0u)
+                wr32(rdram, kVa_MOVEDEVICE_pCollidedWith, 0u);
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        if (g_orig_MOVEDEVICE_CheckCollision)
+            g_orig_MOVEDEVICE_CheckCollision(rdram, ctx, runtime);
+    }
+
+    void hook_ROCKET_CheckCollision(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kVa_ROCKET_CheckCollision &&
+            (cith::stockSyncCatInactive(rdram) || cith::stockSyncDownedCatFloats(rdram)))
+        {
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        if (g_orig_ROCKET_CheckCollision)
+            g_orig_ROCKET_CheckCollision(rdram, ctx, runtime);
+    }
+
+    void hook_HOOKLINE_CheckCollision(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kVa_HOOKLINE_CheckCollision &&
+            (cith::stockSyncCatInactive(rdram) || cith::stockSyncDownedCatFloats(rdram)))
+        {
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        if (g_orig_HOOKLINE_CheckCollision)
+            g_orig_HOOKLINE_CheckCollision(rdram, ctx, runtime);
     }
 
     // Xbox CITH_RailTeleporterUse: stock already checked tube proximity and the Triangle press;
@@ -6424,8 +6549,11 @@ namespace
             const bool isRetry = callerIs(runtime, savedRa, kVa_RETRYBONUS_Update);
             const bool isPauseQuit = !isRetry && callerIs(runtime, savedRa, kVa_PAUSEMENU_QuitHandler);
             const bool isDialogue = !isRetry && !isPauseQuit && callerIs(runtime, savedRa, kVa_COMMS_UpdateTeletyping);
+            const bool isSaveInitCancel = !isRetry && !isPauseQuit && !isDialogue && g_skipAutoSavePrompt &&
+                                          callerIs(runtime, savedRa, kVa_SAVEGAME_InitialScreen);
             int houseSite = -1;
-            if (!isRetry && !isPauseQuit && !isDialogue && cith::coopRole() == 2 && getRegU32(ctx, 4) == 0u)
+            if (!isRetry && !isPauseQuit && !isDialogue && !isSaveInitCancel &&
+                cith::coopRole() == 2 && getRegU32(ctx, 4) == 0u)
             {
                 if (callerIs(runtime, savedRa, kVa_HUB_HandleWaiting))
                     houseSite = static_cast<int>(cith::StockHouseSite::Waiting);
@@ -6434,9 +6562,10 @@ namespace
                 else if (callerIs(runtime, savedRa, kVa_HUB_HandleRequestEnter))
                     houseSite = static_cast<int>(cith::StockHouseSite::Confirm);
             }
-            if (isRetry || isPauseQuit || isDialogue || houseSite >= 0)
+            if (isRetry || isPauseQuit || isDialogue || isSaveInitCancel || houseSite >= 0)
                 g_padButtonFrames.push_back({savedRa, getRegU32(ctx, 5), isRetry, isPauseQuit,
-                                             getRegU32(ctx, 4), getRegU32(ctx, 6), isDialogue, houseSite});
+                                             getRegU32(ctx, 4), getRegU32(ctx, 6), isDialogue,
+                                             isSaveInitCancel, houseSite});
         }
         if (g_orig_PAD_CheckButtonState)
             g_orig_PAD_CheckButtonState(rdram, ctx, runtime);
@@ -6458,6 +6587,11 @@ namespace
                      cith::stockSyncOnDialogueButton(rdram, fr.port, fr.btnMask, fr.mode, &pressed))
             {
                 ctx->r[2] = _mm_set_epi64x(0, pressed);
+            }
+            else if (fr.isSaveInitCancel && fr.btnMask == 0x10u)
+            {
+                // Bypass PAD_BlockButtonsUntilReleased / PAD_BlockPad so the skipped auto-save exits immediately.
+                ctx->r[2] = _mm_set_epi64x(0, 2);
             }
             else if (fr.houseSite >= 0)
             {
@@ -7180,39 +7314,50 @@ namespace
             g_orig_SAVEGAME_Init(rdram, ctx, runtime);
     }
 
-    // A skipped automatic prompt is declined on its first frame through the stock Triangle path, which returns
-    // to the previous game state (Xbox closes the prompt before it opens).
-    struct AutoSaveDeclineFrame
+    // Primary 1:1 Xbox-style guest auto-save skip: LVLLOAD_LoadWithFloatingCat reads
+    // SAVEGAME_bAlwaysShowCompletionCutscene right after SAVEGAME_CalculatePercentageComplete and
+    // skips SAVEGAME_Init entirely when it is non-zero (no state 7 flash, no cancel SFX).
+    // hook_PAD_Update restores the original value once the load loop begins.
+    void hook_SAVEGAME_CalculatePercentageComplete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        uint32_t ra;
-        uint32_t held;
-        uint32_t last;
-    };
-    std::vector<AutoSaveDeclineFrame> g_autoSaveDeclineFrames;
+        if (ctx->pc == kVa_SAVEGAME_CalculatePercentageComplete &&
+            calledFromLevelLoad(runtime, getRegU32(ctx, 31)) &&
+            cith::stockSyncSkipGuestAutoSave() &&
+            kVa_SAVEGAME_bAlwaysShowCompletionCutscene != 0u)
+        {
+            if (!g_savedAutoSaveSuppressFlag)
+            {
+                g_savedAutoSaveSuppressVal = rd32(rdram, kVa_SAVEGAME_bAlwaysShowCompletionCutscene);
+                g_savedAutoSaveSuppressFlag = true;
+            }
+            wr32(rdram, kVa_SAVEGAME_bAlwaysShowCompletionCutscene, 1u);
+        }
+        if (g_orig_SAVEGAME_CalculatePercentageComplete)
+            g_orig_SAVEGAME_CalculatePercentageComplete(rdram, ctx, runtime);
+    }
+
+    // Belt-and-suspenders: if SAVEGAME_InitialScreen is ever reached from a skipped automatic prompt,
+    // hook_PAD_CheckButtonState returns Triangle (2) directly until GAMESTATE leaves state 7.
+    std::vector<uint32_t> g_saveInitScreenFrames;
 
     void hook_SAVEGAME_InitialScreen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const bool decline = ctx->pc == kVa_SAVEGAME_InitialScreen && g_skipAutoSavePrompt &&
-                             kVa_PAD_Data != 0u && kVa_PAD_LastData != 0u;
-        if (decline)
-        {
-            g_skipAutoSavePrompt = false;
-            constexpr uint32_t kTriangle = 0x0010u;
-            const uint32_t ra = getRegU32(ctx, 31);
-            const uint32_t held = rd32(rdram, kVa_PAD_Data + 0x90u);
-            const uint32_t last = rd32(rdram, kVa_PAD_LastData + 0x90u);
-            g_autoSaveDeclineFrames.push_back({ra, held, last});
-            wr32(rdram, kVa_PAD_Data + 0x90u, held | kTriangle);
-            wr32(rdram, kVa_PAD_LastData + 0x90u, last & ~kTriangle);
-        }
+        if (ctx->pc == kVa_SAVEGAME_InitialScreen && g_skipAutoSavePrompt)
+            g_saveInitScreenFrames.push_back(getRegU32(ctx, 31));
         if (g_orig_SAVEGAME_InitialScreen)
             g_orig_SAVEGAME_InitialScreen(rdram, ctx, runtime);
-        if (!g_autoSaveDeclineFrames.empty() && ctx->pc == g_autoSaveDeclineFrames.back().ra)
+        if (!g_saveInitScreenFrames.empty() && ctx->pc == g_saveInitScreenFrames.back())
         {
-            const AutoSaveDeclineFrame fr = g_autoSaveDeclineFrames.back();
-            g_autoSaveDeclineFrames.pop_back();
-            wr32(rdram, kVa_PAD_Data + 0x90u, fr.held);
-            wr32(rdram, kVa_PAD_LastData + 0x90u, fr.last);
+            g_saveInitScreenFrames.pop_back();
+            uint32_t fsmState = 0u;
+            if (kVa_GAMESTATE_pFSM != 0u)
+            {
+                const uint32_t fsm = rd32(rdram, kVa_GAMESTATE_pFSM);
+                if (fsm >= 0x00100000u && fsm + 0x10u <= PS2_RAM_SIZE)
+                    fsmState = rd32(rdram, fsm + 0x0Cu);
+            }
+            if (fsmState != 7u)
+                g_skipAutoSavePrompt = false;
         }
     }
 
@@ -7773,6 +7918,7 @@ namespace
             {
                 wr32(rdram, g_pmLobbySettingsRowVa + 0x04u, pal_net_role() == 1 ? 0u : kRowHidden);
             }
+            applyGuestPauseRowHiding(rdram);
 
             if (g_pauseOwnsProfileEditor && menuVa != g_pmRootMenuVa)
                 cancelPauseProfileEditor();
@@ -8048,11 +8194,32 @@ namespace
             g_orig_FRONTEND_ScreenAlignRender(rdram, ctx, runtime);
     }
 
+    // Xbox __wrap_sub_00076860: apply the bonus spectator (or object QA) camera right after
+    // CAMERA_GenerateMatrix computes this frame's camera inside RENDER_BuildMatrices.
+    void hook_CAMERA_GenerateMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kVa_CAMERA_GenerateMatrix &&
+            callerIs(runtime, getRegU32(ctx, 31), kVa_RENDER_BuildMatrices))
+        {
+            g_cameraGenFrames.push_back(getRegU32(ctx, 31));
+        }
+        if (g_orig_CAMERA_GenerateMatrix)
+            g_orig_CAMERA_GenerateMatrix(rdram, ctx, runtime);
+        if (!g_cameraGenFrames.empty() && ctx->pc == g_cameraGenFrames.back())
+        {
+            g_cameraGenFrames.pop_back();
+            cith::coopBeginMainRenderCamera(rdram);
+            if (!cith::coopSpectatorCameraActive())
+                pal_object_qa_camera_begin();
+        }
+    }
+
     void hook_RENDER_MainRender(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == kVa_RENDER_MainRender && runtime)
         {
             ++g_mainRenderSeq;
+            g_skipAutoSavePrompt = false;
             cith::bridge().inFmv.store(false, std::memory_order_relaxed);
             syncUiContextFlags(rdram);
             if (cith::bridge().pendingVolumeApply.exchange(false, std::memory_order_acq_rel))
@@ -8064,9 +8231,12 @@ namespace
             cith::coopOnMainRender(rdram, runtime, callGuest4);
             cith::stockSyncOnMainRender(rdram, *runtime);
             g_mainRenderFrames.push_back(getRegU32(ctx, 31));
-            cith::coopBeginMainRenderCamera(rdram);
-            if (!cith::coopSpectatorCameraActive())
-                pal_object_qa_camera_begin();
+            if (kVa_CAMERA_GenerateMatrix == 0u)
+            {
+                cith::coopBeginMainRenderCamera(rdram);
+                if (!cith::coopSpectatorCameraActive())
+                    pal_object_qa_camera_begin();
+            }
         }
         if (g_orig_RENDER_MainRender)
             g_orig_RENDER_MainRender(rdram, ctx, runtime);
@@ -8085,6 +8255,7 @@ namespace
     {
         if (ctx->pc == kVa_LVLLOAD_Loading)
         {
+            g_skipAutoSavePrompt = false;
             clearFrontendMenuVas();
             closeProfileEditor();
             closeAddressEditor();
@@ -8307,6 +8478,10 @@ namespace
         hookWrap(runtime, kVa_HULLCOL_DoPlayerCollision, g_orig_HULLCOL_DoPlayerCollision, hook_HULLCOL_DoPlayerCollision);
         hookWrap(runtime, kVa_HULLCOL_DoSimplePlayerSwitchCollision, g_orig_HULLCOL_DoSimplePlayerSwitchCollision,
                  hook_HULLCOL_DoSimplePlayerSwitchCollision);
+        hookWrap(runtime, kVa_GOOBALLOON_TriggerTimer, g_orig_GOOBALLOON_TriggerTimer, hook_GOOBALLOON_TriggerTimer);
+        hookWrap(runtime, kVa_MOVEDEVICE_CheckCollision, g_orig_MOVEDEVICE_CheckCollision, hook_MOVEDEVICE_CheckCollision);
+        hookWrap(runtime, kVa_ROCKET_CheckCollision, g_orig_ROCKET_CheckCollision, hook_ROCKET_CheckCollision);
+        hookWrap(runtime, kVa_HOOKLINE_CheckCollision, g_orig_HOOKLINE_CheckCollision, hook_HOOKLINE_CheckCollision);
         hookWrap(runtime, kVa_TELEPORTER_PollForUseRequest, g_orig_TELEPORTER_PollForUseRequest,
                  hook_TELEPORTER_PollForUseRequest);
         hookWrap(runtime, kVa_SCRIPTS_PlayScriptNamed, g_orig_SCRIPTS_PlayScriptNamed, hook_SCRIPTS_PlayScriptNamed);
@@ -8340,6 +8515,8 @@ namespace
         hookWrap(runtime, kVa_PLAYERWEAPON_HandleEnemyPickupCollisions, g_orig_PLAYERWEAPON_HandleEnemyPickupCollisions, hook_PLAYERWEAPON_HandleEnemyPickupCollisions);
         hookWrap(runtime, kVa_SAVEGAME_Init, g_orig_SAVEGAME_Init, hook_SAVEGAME_Init);
         hookWrap(runtime, kVa_SAVEGAME_InitialScreen, g_orig_SAVEGAME_InitialScreen, hook_SAVEGAME_InitialScreen);
+        hookWrap(runtime, kVa_SAVEGAME_CalculatePercentageComplete, g_orig_SAVEGAME_CalculatePercentageComplete, hook_SAVEGAME_CalculatePercentageComplete);
+        hookWrap(runtime, kVa_CAMERA_GenerateMatrix, g_orig_CAMERA_GenerateMatrix, hook_CAMERA_GenerateMatrix);
 
         hookWrap(runtime, kVa_BOSS_Init, g_orig_BOSS_Init, hook_BOSS_Init);
         hookWrap(runtime, kVa_COMMS_QueueData, g_orig_COMMS_QueueData, hook_COMMS_QueueData);

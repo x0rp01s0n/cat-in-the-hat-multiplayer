@@ -106,11 +106,12 @@ static inline bool cith_prompt_is_menu_context(const char *text,
             return true;
     }
     /* Dialogue / screen continue prompts (EN/DE/FR/ES/IT) */
-    if (strstr(text, "Continue") != NULL || strstr(text, "continue") != NULL ||
-        strstr(text, "Weiter") != NULL || strstr(text, "weiter") != NULL ||
-        strstr(text, "Continuer") != NULL || strstr(text, "continuer") != NULL ||
-        strstr(text, "Continuar") != NULL || strstr(text, "continuar") != NULL ||
-        strstr(text, "Continua") != NULL || strstr(text, "continua") != NULL)
+    if (len <= 64u &&
+        (strstr(text, "Continue") != NULL || strstr(text, "continue") != NULL ||
+         strstr(text, "Weiter") != NULL || strstr(text, "weiter") != NULL ||
+         strstr(text, "Continuer") != NULL || strstr(text, "continuer") != NULL ||
+         strstr(text, "Continuar") != NULL || strstr(text, "continuar") != NULL ||
+         strstr(text, "Continua") != NULL || strstr(text, "continua") != NULL))
         return true;
     return false;
 }

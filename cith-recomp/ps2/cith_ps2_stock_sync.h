@@ -41,6 +41,7 @@ namespace cith
     bool stockSyncWorldFrozen(uint8_t *rdram);
     bool stockSyncHostPaused();
     bool stockSyncCatFrozen(uint8_t *rdram);
+    bool stockSyncCatInactive(const uint8_t *rdram);
     // Guest pause as an overlay (Xbox pal-session.c pause_world_enter): the world keeps running and
     // the stock white fade + blocking LVLLOAD_PauseMenuScreen are skipped. Only the host pause stops a guest.
     bool stockSyncGuestPauseOverlay(uint8_t *rdram);

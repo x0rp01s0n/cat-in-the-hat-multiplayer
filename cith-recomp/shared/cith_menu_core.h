@@ -22,7 +22,7 @@ extern "C" {
 
 enum {
     CITH_MENU_MAX_ROWS          = 12,
-    CITH_MENU_PROMPT_CAP        = 320,
+    CITH_MENU_PROMPT_CAP        = 640,
     CITH_MENU_MASTER_GAP_SPACES = 14
 };
 

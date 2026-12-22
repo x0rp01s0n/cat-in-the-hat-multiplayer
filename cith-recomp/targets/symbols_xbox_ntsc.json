@@ -4,10 +4,10 @@
   "entry_va": 1410807,
   "xbe_sha256": "bbe1ccf5e6bf65c59b929c11f718b5b40826bcdad2572d2e15a5bd017c6f9022",
   "front_slider_row_ebp_off": 76,
-  "matched_count": 191,
-  "total_count": 191,
-  "va_matched_count": 776,
-  "va_total_count": 776,
+  "matched_count": 193,
+  "total_count": 193,
+  "va_matched_count": 782,
+  "va_total_count": 782,
   "symbols": {
     "CDirectSoundBuffer_Release": {
       "kind": "function",
@@ -281,6 +281,14 @@
       "va": 114592,
       "method": "insn-map"
     },
+    "CITH_Coop_sub_0002C520": {
+      "kind": "function",
+      "library": "CITH",
+      "pal_va": 181536,
+      "stack_bytes": 0,
+      "va": 181424,
+      "method": "insn-map"
+    },
     "CITH_Coop_sub_0002D6D0": {
       "kind": "function",
       "library": "CITH",
@@ -471,6 +479,14 @@
       "pal_va": 568368,
       "stack_bytes": 0,
       "va": 566848,
+      "method": "insn-map"
+    },
+    "CITH_Coop_sub_00091830": {
+      "kind": "function",
+      "library": "CITH",
+      "pal_va": 596016,
+      "stack_bytes": 0,
+      "va": 594416,
       "method": "insn-map"
     },
     "CITH_Coop_sub_0009D210": {
@@ -1590,6 +1606,7 @@
     "0x00029E00": 171408,
     "0x00029EC1": 171601,
     "0x0002A1B6": 172358,
+    "0x0002C520": 181424,
     "0x0002D6D0": 185936,
     "0x0002D9F0": 186736,
     "0x0002D9FF": 186751,
@@ -1761,6 +1778,8 @@
     "0x00087563": 552819,
     "0x0008AC30": 566848,
     "0x0008D370": 576896,
+    "0x0009175C": 594204,
+    "0x00091830": 594416,
     "0x00092292": 597074,
     "0x00094270": 605232,
     "0x0009812A": 621290,
@@ -1938,6 +1957,7 @@
     "0x000D9E89": 886633,
     "0x000D9EA0": 886656,
     "0x000D9EA5": 886661,
+    "0x000D9EAA": 886666,
     "0x000D9ED6": 886710,
     "0x000D9EDB": 886715,
     "0x000D9EE5": 886725,
@@ -2154,8 +2174,10 @@
     "0x00268C08": 2509088,
     "0x00269114": 2510380,
     "0x00269118": 2510384,
+    "0x00269154": 2510444,
     "0x0026C6B4": 2524084,
     "0x0026C6BC": 2524092,
+    "0x0026C7C0": 2524352,
     "0x0026CC60": 2525536,
     "0x0026ECE8": 2533864,
     "0x00271B80": 2545792,

@@ -1,5 +1,6 @@
 #include "cith_va_map.h"
 #include "pal-enemy-capture-stock.h"
+#include "pal-bonus-sync.h"
 #include "pal-enemy-capture.h"
 #include "pal-goo.h"
 #include "pal-pause.h"
@@ -84,7 +85,8 @@ static bool stock_room(unsigned level, unsigned room)
 
 HLE_EXPORT(CITH_CatCheckFloatingBubblePickup)
 {
-    if (pal_pause_cat_frozen() || pal_team_hold_cat(HLE_MEM32(LEVEL), HLE_MEM32(ROOM))) return;
+    if (pal_pause_cat_frozen() || pal_bonus_spectating() ||
+        pal_team_hold_cat(HLE_MEM32(LEVEL), HLE_MEM32(ROOM))) return;
     /* Stock's scan can replace the carry, regardless of which bubble supplied it. */
     if (read_float(CARRIED_TIME) > 0.f && pal_player_sync_enabled() &&
         stock_room(HLE_MEM32(LEVEL), HLE_MEM32(ROOM))) return;

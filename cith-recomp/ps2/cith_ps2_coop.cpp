@@ -84,6 +84,19 @@ namespace cith
             kWaveClip = 1,
             kWaveSamplesPerSecond = 30,
             kPreviewHeightPx = 480,
+
+            // Actor / FSM / traversal bubble offsets (1:1 with coop/pal-player-stock.c)
+            kActorTypeOff = 0x50,
+            kActorModelOff = 0x100,
+            kHookModelSize = 0x9C,
+            kRocketType = 12,
+            kHookType = 7,
+            kFsmStateCountOff = 0x04,
+            kFsmStateCurrentOff = 0x0C,
+            kZiplineState = 6,
+            kPlayerBubbleWidthOff = 0x24,
+            kPlayerBubbleHeightOff = 0x28,
+            kPlayerBubbleFlagsOff = 0x34,
         };
 
         struct GuestPart
@@ -93,13 +106,15 @@ namespace cith
         };
         static_assert(sizeof(GuestPart) == 0xE0, "PS2 GuestPart size");
 
-        // Untouched EE RAM scratch region above LEVEL.REL (0x01EA5000..0x01EA6BFF):
+        // Untouched EE RAM scratch region above LEVEL.REL (0x01EA5000..0x01EA6FFF):
         //   0x01EA5000..0x01EA64FF : 8 * 3 retained GuestPart structs (Body, Hat, Umbrella per seat)
         //   0x01EA6500..0x01EA679F : 3 retained preview GuestPart structs (Body, Hat, Umbrella)
         //   0x01EA6800..0x01EA68FF : Scratch 4x4 matrices for ANIM_GetMarker
+        //   0x01EA6900..0x01EA6FFF : 8 retained mount GuestPart structs (Rocket / Hook per seat)
         constexpr uint32_t kCoopGuestPartsBase   = 0x01EA5000u;
         constexpr uint32_t kCoopPreviewPartsBase = 0x01EA6500u;
         constexpr uint32_t kCoopScratchMatVa     = 0x01EA6800u;
+        constexpr uint32_t kCoopGuestMountsBase  = 0x01EA6900u;
 
         // Active EE guest thread context for synchronous extern "C" callbacks
         uint8_t *g_eeRdram = nullptr;
@@ -358,6 +373,48 @@ namespace cith
             return resourceVa != 0u && (kVa_PLAYER_ae == 0u || resourceVa == kVa_PLAYER_ae);
         }
 
+        bool validActorVa(uint32_t va)
+        {
+            return va >= 0x00100000u && va < PS2_RAM_SIZE - 0x200u;
+        }
+
+        bool ridingZipline(const uint8_t *rdram)
+        {
+            if (kVa_DYNAMSTATE_pFSM == 0u)
+                return false;
+            const uint32_t states = rd32(rdram, kVa_DYNAMSTATE_pFSM);
+            if (states < 0x00100000u || states >= PS2_RAM_SIZE - 0x10u)
+                return false;
+            return rd32(rdram, states + kFsmStateCountOff) > kZiplineState &&
+                   rd32(rdram, states + kFsmStateCurrentOff) == kZiplineState;
+        }
+
+        void captureMount(const uint8_t *rdram, PalPlayerPose &local)
+        {
+            const uint32_t rocket = (kVa_ROCKET_pActiveRocket != 0u) ? rd32(rdram, kVa_ROCKET_pActiveRocket) : 0u;
+            if (validActorVa(rocket) && rd16(rdram, rocket + kActorTypeOff) == kRocketType)
+            {
+                const uint32_t model = rocket + kActorModelOff;
+                std::memcpy(local.mount, rdram + (rocket & PS2_RAM_MASK), sizeof(local.mount));
+                local.mount_kind = PAL_MOUNT_ROCKET;
+                local.mount_clip = rd16(rdram, model + kModelClip);
+                local.mount_frame = rd16(rdram, model + kModelFrame);
+                std::memcpy(&local.mount_fraction, rdram + ((model + kModelFraction) & PS2_RAM_MASK),
+                            sizeof(local.mount_fraction));
+                local.mount_fraction = clampFraction(local.mount_fraction);
+                return;
+            }
+            if (ridingZipline(rdram) && kVa_HOOKLINE_pHeldHookLine != 0u)
+            {
+                const uint32_t hook = rd32(rdram, kVa_HOOKLINE_pHeldHookLine);
+                if (validActorVa(hook) && rd16(rdram, hook + kActorTypeOff) == kHookType)
+                {
+                    std::memcpy(local.mount, rdram + (hook & PS2_RAM_MASK), sizeof(local.mount));
+                    local.mount_kind = PAL_MOUNT_HOOK;
+                }
+            }
+        }
+
         uint16_t clipFrames(const uint8_t *rdram, uint32_t resourceVa, uint16_t clip)
         {
             if (resourceVa < 0x00100000u || resourceVa >= PS2_RAM_SIZE)
@@ -371,6 +428,88 @@ namespace cith
             if (entryVa < 0x00100000u || entryVa >= PS2_RAM_SIZE)
                 return 0u;
             return rd16(rdram, entryVa + kClipFrameCount);
+        }
+
+        void queuePeerMount(uint8_t *rdram, PS2Runtime &rt, CallGuest4Fn callGuest4Fn,
+                            unsigned seat, const PalPlayerPose &remote)
+        {
+            if (!callGuest4Fn || seat == 0u || seat > PAL_PLAYER_SEATS || kVa_ANIM_Render == 0u)
+                return;
+            if (remote.mount[15] == 0.0f || !finiteMatrix(remote.mount))
+                return;
+
+            uint32_t source = 0u;
+            size_t modelSize = 0u;
+            uint16_t clip = 0u, frame = 0u;
+            float fraction = 0.0f;
+            if (remote.mount_kind == PAL_MOUNT_ROCKET)
+            {
+                uint32_t rocket = 0u;
+                if (kVa_ROCKET_Lists != 0u)
+                {
+                    const uint32_t r0 = rd32(rdram, kVa_ROCKET_Lists);
+                    const uint32_t r1 = rd32(rdram, kVa_ROCKET_Lists + 4u);
+                    if (validActorVa(r0) && rd16(rdram, r0 + kActorTypeOff) == kRocketType)
+                        rocket = r0;
+                    else if (validActorVa(r1) && rd16(rdram, r1 + kActorTypeOff) == kRocketType)
+                        rocket = r1;
+                }
+                if (rocket == 0u && kVa_ROCKET_pActiveRocket != 0u)
+                {
+                    const uint32_t active = rd32(rdram, kVa_ROCKET_pActiveRocket);
+                    if (validActorVa(active) && rd16(rdram, active + kActorTypeOff) == kRocketType)
+                        rocket = active;
+                }
+                if (rocket == 0u)
+                    return;
+                source = rocket + kActorModelOff;
+                modelSize = kModelSize;
+                clip = remote.mount_clip;
+                frame = remote.mount_frame;
+                fraction = clampFraction(remote.mount_fraction);
+            }
+            else
+            {
+                uint32_t hook = (kVa_HOOKLINE_pLiveList != 0u) ? rd32(rdram, kVa_HOOKLINE_pLiveList) : 0u;
+                if (!validActorVa(hook) || rd16(rdram, hook + kActorTypeOff) != kHookType)
+                {
+                    hook = (kVa_HOOKLINE_pHeldHookLine != 0u) ? rd32(rdram, kVa_HOOKLINE_pHeldHookLine) : 0u;
+                    if (!validActorVa(hook) || rd16(rdram, hook + kActorTypeOff) != kHookType)
+                        return;
+                }
+                source = hook + kActorModelOff;
+                modelSize = kHookModelSize;
+                clip = 1u;
+                frame = 0u;
+                fraction = 0.0f;
+            }
+
+            const uint32_t resourceVa = rd32(rdram, source + kModelResource);
+            if (resourceVa < 0x00100000u || resourceVa >= PS2_RAM_SIZE)
+                return;
+
+            const uint32_t dstModelVa = kCoopGuestMountsBase + static_cast<uint32_t>((seat - 1u) * sizeof(GuestPart));
+            const uint32_t dstMatVa = dstModelVa + static_cast<uint32_t>(offsetof(GuestPart, matrix));
+            std::memset(rdram + (dstModelVa & PS2_RAM_MASK), 0, kModelSize);
+            std::memcpy(rdram + (dstModelVa & PS2_RAM_MASK), rdram + (source & PS2_RAM_MASK), modelSize);
+            std::memcpy(rdram + (dstMatVa & PS2_RAM_MASK), remote.mount, sizeof(remote.mount));
+
+            const uint16_t frames = clipFrames(rdram, resourceVa, clip);
+            if (frames != 0u)
+            {
+                if (frame >= frames)
+                {
+                    frame = static_cast<uint16_t>(frames - 1u);
+                    fraction = 0.0f;
+                }
+                wr16(rdram, dstModelVa + kModelClip, clip);
+                wr16(rdram, dstModelVa + kModelFrame, frame);
+                std::memcpy(rdram + ((dstModelVa + kModelFraction) & PS2_RAM_MASK), &fraction, sizeof(fraction));
+                wr16(rdram, dstModelVa + kModelBlendFlags,
+                     static_cast<uint16_t>(rd16(rdram, dstModelVa + kModelBlendFlags) & ~1u));
+            }
+            std::memset(rdram + ((dstModelVa + kModelOverrides) & PS2_RAM_MASK), 0, 8u);
+            callGuest4Fn(rt, kVa_ANIM_Render, dstModelVa, dstMatVa, 0u, 0u);
         }
 
         uint32_t seatNoticeAccent(unsigned seat)
@@ -1233,12 +1372,27 @@ namespace cith
     {
         if (ctx->pc == kVa_ANIM_Render)
         {
+            const uint32_t savedRa = getRegU32(ctx, 31);
+            const uint32_t modelVa = getRegU32(ctx, 4);
+            if (g_capturingLocalPlayer && pal_bonus_spectating())
+            {
+                for (unsigned p = 0u; p < kPartCount; ++p)
+                {
+                    if (modelVa != 0u && modelVa == stockModelVa(p))
+                    {
+                        // Hide eliminated local Cat locally and omit from network broadcast (Xbox parity).
+                        ctx->r[2] = _mm_set_epi64x(0, 0);
+                        ctx->pc = savedRa;
+                        return;
+                    }
+                }
+            }
             AnimRenderFrame fr{};
-            fr.savedRa = getRegU32(ctx, 31);
+            fr.savedRa = savedRa;
             fr.capture = (g_capturingLocalPlayer || g_capturingHouseCat);
             if (fr.capture)
             {
-                fr.modelVa = getRegU32(ctx, 4);
+                fr.modelVa = modelVa;
                 fr.matrixVa = getRegU32(ctx, 5);
             }
             g_animRenderFrames.push_back(fr);
@@ -1409,6 +1563,24 @@ namespace cith
 
         if ((g_capturedLocal.visible & (1u << kPartBody)) == 0u)
             g_capturedLocal.visible = 0u;
+        else
+        {
+            if (!stockSyncDownedCatFloats(rdram))
+                captureMount(rdram, g_capturedLocal);
+            if (kVa_PLAYERBUBBLE_Bubble != 0u &&
+                (rd32(rdram, kVa_PLAYERBUBBLE_Bubble + kPlayerBubbleFlagsOff) & 1u) != 0u)
+            {
+                std::memcpy(g_capturedLocal.traversal.center,
+                            rdram + (kVa_PLAYERBUBBLE_Bubble & PS2_RAM_MASK),
+                            sizeof(g_capturedLocal.traversal.center));
+                std::memcpy(&g_capturedLocal.traversal.half_width,
+                            rdram + ((kVa_PLAYERBUBBLE_Bubble + kPlayerBubbleWidthOff) & PS2_RAM_MASK),
+                            sizeof(float));
+                std::memcpy(&g_capturedLocal.traversal.half_height,
+                            rdram + ((kVa_PLAYERBUBBLE_Bubble + kPlayerBubbleHeightOff) & PS2_RAM_MASK),
+                            sizeof(float));
+            }
+        }
 
         float camView[16]{};
         if (kVa_CAMERA_WorldToCameraMatrix != 0u)
@@ -1451,6 +1623,7 @@ namespace cith
                         }
                     }
                 }
+                queuePeerMount(rdram, *runtime, callGuest4Fn, seat, rem);
             }
             if (drawn != 0u)
             {
@@ -1664,9 +1837,24 @@ namespace cith
                 }
                 if (tCount > 0u)
                 {
-                    (void)pal_gpu_rescue_begin(rescueSec);
-                    pal_sprite_draw(tex, -20.0f, tQuads, tCount);
-                    pal_gpu_rescue_end();
+                    uint32_t bubbleTex = cithGlGsGetBubbleTextureHandle();
+                    if (bubbleTex == 0u && kVa_PLAYERWEAPON_pShotBubbleTexture != 0u &&
+                        kVa_BLIT_UploadTextureSPDMA != 0u)
+                    {
+                        const uint32_t texPtr = rd32(rdram, kVa_PLAYERWEAPON_pShotBubbleTexture);
+                        if (texPtr != 0u)
+                        {
+                            callGuest4Fn(*runtime, kVa_BLIT_UploadTextureSPDMA, texPtr, 0u, 0u, 0u);
+                            if (kVa_SPDMA_StartDMA != 0u)
+                                callGuest4Fn(*runtime, kVa_SPDMA_StartDMA, 0u, 0u, 0u, 0u);
+                            bubbleTex = cithGlGsCaptureActiveTex0AsBubble();
+                        }
+                    }
+                    if (bubbleTex != 0u)
+                    {
+                        cithGlGsSetSpriteShader(CithPs2SpriteShader::Stock, 0.0f);
+                        pal_sprite_draw(bubbleTex, -20.0f, tQuads, tCount);
+                    }
                 }
             }
 

@@ -792,7 +792,9 @@ namespace
                                         op.kind == GlOp::Kind::MenuQuads2D ||
                                         op.kind == GlOp::Kind::CompositePreview2D ||
                                         op.kind == GlOp::Kind::CustomSprite3D);
+                const bool selfFeedback = (op.state.tme != 0u && (op.state.texHandle & kFboSelfFlag) != 0u);
                 if (op.kind == GlOp::Kind::Draw &&
+                    !selfFeedback &&
                     !ops.empty() &&
                     ops.back().kind == GlOp::Kind::Draw &&
                     ops.back().state == op.state &&
@@ -1982,7 +1984,9 @@ void main()
 
             syncRenderTargetFromVram(state.context);
             const size_t dumpOpsBefore = m_eeStaging.ops.size();
-            if (!m_eeStaging.ops.empty() &&
+            const bool selfFeedback = (glState.tme != 0u && (glState.texHandle & kFboSelfFlag) != 0u);
+            if (!selfFeedback &&
+                !m_eeStaging.ops.empty() &&
                 m_eeStaging.ops.back().kind == GlOp::Kind::Draw &&
                 ((state.stateVersion != 0u && state.stateVersion == m_lastDrawOpVersion) ||
                  m_eeStaging.ops.back().state == glState))
@@ -2151,6 +2155,8 @@ void main()
                         fx1 = mapTwoDX(fx1, m_twoDPlacement);
                     }
                     else if (state.prim.tme && state.prim.fst && spanX < 128.0f && spanY < 128.0f &&
+                             (glState.texHandle & kFboTexFlag) == 0u &&
+                             (state.context.frame.fbmsk & 0x00FFFFFFu) != 0x00FFFFFFu &&
                              !(((state.context.test >> 16) & 1u) != 0u && ((state.context.test >> 17) & 3u) >= 2u))
                     {
                         fx0 = 320.0f + (fx0 - 320.0f) * 0.75f;
@@ -2220,7 +2226,9 @@ void main()
             else
                 syncRenderTargetFromVram(state.context);
             const size_t dumpOpsBefore = m_eeStaging.ops.size();
-            if (!m_eeStaging.ops.empty() &&
+            const bool selfFeedback = (glState.tme != 0u && (glState.texHandle & kFboSelfFlag) != 0u);
+            if (!selfFeedback &&
+                !m_eeStaging.ops.empty() &&
                 m_eeStaging.ops.back().kind == GlOp::Kind::Draw &&
                 ((state.stateVersion != 0u && state.stateVersion == m_lastDrawOpVersion) ||
                  m_eeStaging.ops.back().state == glState))

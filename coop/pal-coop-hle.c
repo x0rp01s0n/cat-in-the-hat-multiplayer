@@ -153,6 +153,11 @@ void __wrap_sub_0001BFB0(void);
 void __real_sub_0001BFB0(void) { invoke_orig(hle_original_CITH_Coop_sub_0001BFB0); }
 HLE_EXPORT(CITH_Coop_sub_0001BFB0) { invoke_wrap(__wrap_sub_0001BFB0); }
 
+HLE_ORIGINAL(CITH_Coop_sub_0002C520);
+void __wrap_sub_0002C520(void);
+void __real_sub_0002C520(void) { invoke_orig(hle_original_CITH_Coop_sub_0002C520); }
+HLE_EXPORT(CITH_Coop_sub_0002C520) { invoke_wrap(__wrap_sub_0002C520); }
+
 HLE_ORIGINAL(CITH_Coop_sub_0002D6D0);
 void __wrap_sub_0002D6D0(void);
 void __real_sub_0002D6D0(void) { invoke_orig(hle_original_CITH_Coop_sub_0002D6D0); }
@@ -272,6 +277,11 @@ HLE_ORIGINAL(CITH_Coop_sub_0008AC30);
 void __wrap_sub_0008AC30(void);
 void __real_sub_0008AC30(void) { invoke_orig(hle_original_CITH_Coop_sub_0008AC30); }
 HLE_EXPORT(CITH_Coop_sub_0008AC30) { invoke_wrap(__wrap_sub_0008AC30); }
+
+HLE_ORIGINAL(CITH_Coop_sub_00091830);
+void __wrap_sub_00091830(void);
+void __real_sub_00091830(void) { invoke_orig(hle_original_CITH_Coop_sub_00091830); }
+HLE_EXPORT(CITH_Coop_sub_00091830) { invoke_wrap(__wrap_sub_00091830); }
 
 HLE_ORIGINAL(CITH_Coop_sub_0009D210);
 void __wrap_sub_0009D210(void);

@@ -590,6 +590,13 @@ def emit_ps2_cith_headers(info: Ps2ElfInfo, out_dir: Path) -> Tuple[Path, Path]:
         "DYNAMANIM_RequestAction",
         "HULLCOL_DoPlayerSwitchCollisionOnly",
         "HULLCOL_DoSimplePlayerSwitchCollision",
+        "GOOBALLOON_Update",
+        "GOOBALLOON_TriggerTimer",
+        "MOVEDEVICE_CheckCollision",
+        "MOVEDEVICE_pCollidedWith",
+        "DYNAMJUMP_bMidAirJumpAvailable",
+        "ROCKET_CheckCollision",
+        "HOOKLINE_CheckCollision",
         "PLAYERPATH_SetupInformation",
         "TELEPORTER_PollForUseRequest",
         "TELEPORTER_Update",
@@ -1120,6 +1127,15 @@ def emit_ps2_cith_headers(info: Ps2ElfInfo, out_dir: Path) -> Tuple[Path, Path]:
         # Phase 5A: binary-neutral UI / capture / pad symbols
         "PADCAPTURE_uStatus",
         "PAD_LastData",
+        # Bonus spectator camera, guest auto-save skip, rocket/zipline mount sync
+        "CAMERA_GenerateMatrix",
+        "RENDER_BuildMatrices",
+        "SAVEGAME_CalculatePercentageComplete",
+        "SAVEGAME_bAlwaysShowCompletionCutscene",
+        "ROCKET_pActiveRocket",
+        "ROCKET_Lists",
+        "HOOKLINE_pHeldHookLine",
+        "HOOKLINE_pLiveList",
     )
 
     frontend_names = (

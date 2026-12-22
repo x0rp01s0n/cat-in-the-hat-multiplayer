@@ -66,9 +66,11 @@ static bool free_flight;
 static float free_x, free_z, free_origin_x, free_origin_z, free_axis_x, free_axis_z;
 
 void __real_sub_0007E810(void);
+void __real_sub_0002C520(void);
 void __real_sub_0002D6D0(void);
 void __real_sub_0002D9F0(void);
 void __real_sub_00038FA0(void);
+void __real_sub_00091830(void);
 void __real_sub_00047F80(void);
 void __real_sub_00042710(void);
 void __real_sub_00058960(void);
@@ -869,6 +871,21 @@ void __wrap_sub_00038FA0(void)
         HLE_MEM32(CITH_VA_002C3B10) = HLE_MEM32(CITH_VA_00262BCC) = 0;
         g_esp += 4;
     } else __real_sub_00038FA0();
+}
+
+void __wrap_sub_0002C520(void)
+{
+    /* Do not grab a zipline while paused, spectating, or downed in a rescue bubble. */
+    if (inactive_at(CITH_VA_000D9EAA) || held(CITH_VA_000D9EAA)) g_esp += 4;
+    else __real_sub_0002C520();
+}
+
+void __wrap_sub_00091830(void)
+{
+    /* Do not proximity-trigger a Goo Balloon from GOOBALLOON_Update while paused,
+       spectating, or downed in a rescue bubble; chain explosions and weapon hits keep working. */
+    if (inactive_at(CITH_VA_0009175C) || held(CITH_VA_0009175C)) g_esp += 4;
+    else __real_sub_00091830();
 }
 
 void __wrap_sub_00047F80(void)

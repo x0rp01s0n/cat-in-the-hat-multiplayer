@@ -149,16 +149,24 @@ void cith_menu_core_format_prompt(const unsigned char *raw,
     bool any_changed = false;
     for (size_t i = 0u; i < len; ++i) {
         const unsigned char c = raw[i];
+        const bool is_face_btn = (c >= CITH_GLYPH_PS2_TRIANGLE && c <= CITH_GLYPH_PS2_CIRCLE) ||
+                                 (c >= CITH_GLYPH_XBOX_Y && c <= CITH_GLYPH_XBOX_A);
         const bool standalone = (i == 0u || cith_prompt_is_delim(raw[i - 1u])) &&
                                 (i + 1u == len || cith_prompt_is_delim(raw[i + 1u]));
-        const char *key = standalone ? cith_keyboard_label_for_glyph(c, modern_controls, is_menu_prompt) : NULL;
+        const char *key = (standalone || is_face_btn)
+                              ? cith_keyboard_label_for_glyph(c, modern_controls, is_menu_prompt)
+                              : NULL;
         if (key) {
             const size_t klen = strlen(key);
-            if (dst_len + klen < sizeof(out->text) - 1u) {
+            const bool need_space = is_face_btn && i + 1u < len && !cith_prompt_is_delim(raw[i + 1u]);
+            const size_t add_len = klen + (need_space ? 1u : 0u);
+            if (dst_len + add_len < sizeof(out->text) - 1u) {
                 memcpy(out->text + dst_len, key, klen);
                 dst_len += klen;
+                if (need_space)
+                    out->text[dst_len++] = ' ';
                 if (i < visible)
-                    new_vis = new_vis - 1u + klen;
+                    new_vis = new_vis - 1u + add_len;
                 any_changed = true;
             }
         } else if (dst_len + 1u < sizeof(out->text) - 1u) {

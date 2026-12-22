@@ -1926,12 +1926,17 @@ namespace cith
 
     bool stockSyncWorldFrozen(uint8_t * /*rdram*/)
     {
-        return pal_host_pause_visible() || pal_boss_wait_retry();
+        return pal_host_pause_visible();
     }
 
     bool stockSyncCatFrozen(uint8_t * /*rdram*/)
     {
         return pal_pause_cat_frozen();
+    }
+
+    bool stockSyncCatInactive(const uint8_t * /*rdram*/)
+    {
+        return pal_bonus_spectating() || pal_pause_cat_frozen();
     }
 
     bool stockSyncIsGuestAtHostNode(uint8_t *rdram)
@@ -2079,7 +2084,7 @@ namespace cith
             return false;
         const uint32_t level = r32(rdram, kVa_MAIN_uCurLevel);
         const uint32_t room = kVa_LEVEL_nActiveSection != 0u ? r32(rdram, kVa_LEVEL_nActiveSection) : 0u;
-        if (pal_pause_cat_frozen() || pal_team_hold_cat(level, room))
+        if (pal_bonus_spectating() || pal_pause_cat_frozen() || pal_team_hold_cat(level, room))
             return true;
         return kVa_PLAYERWEAPON_CollectedEnemy != 0u &&
                rF32(rdram, kVa_PLAYERWEAPON_CollectedEnemy + kCarryTimeOff) > 0.0f && pal_player_sync_enabled() &&
@@ -2534,7 +2539,11 @@ namespace cith
             return false;
         const uint32_t curLvl = (kVa_MAIN_uCurLevel != 0u) ? r32(rdram, kVa_MAIN_uCurLevel) : 0u;
         const uint32_t curRoom = (kVa_LEVEL_nActiveSection != 0u) ? r32(rdram, kVa_LEVEL_nActiveSection) : 0u;
-        if (pal_team_hold_cat(curLvl, curRoom) || pal_pause_cat_frozen() || pal_host_pause_visible())
+        if (pal_bonus_spectating() || pal_pause_cat_frozen() || pal_host_pause_visible())
+            return true;
+        if (pal_bonus_active())
+            return false;
+        if (pal_team_hold_cat(curLvl, curRoom))
             return true;
         return false;
     }
@@ -2546,6 +2555,10 @@ namespace cith
         const uint32_t curLvl = r32(rdram, kVa_MAIN_uCurLevel);
         const uint32_t curRoom = (kVa_LEVEL_nActiveSection != 0u) ? r32(rdram, kVa_LEVEL_nActiveSection) : 0u;
         if (curLvl < 3u || curLvl >= kLevelCount)
+            return false;
+        if (pal_bonus_spectating() || pal_pause_cat_frozen())
+            return true;
+        if (pal_bonus_active())
             return false;
 
         // Xbox go_down: a held Cat stays down; otherwise only in gameplay and before the stock death starts.
@@ -2691,6 +2704,10 @@ namespace cith
         // Host twin of DYNAM_PollDeathHeight. Stock switches the Cat FSM into the falling-death
         // state (12) inline and only then calls PLAYER_KillPlayer, so the Down must be taken here,
         // before that switch (Xbox refuses CatRequestAction(12) at FALL_ACTION_RETURN instead).
+        if (pal_bonus_spectating() || pal_pause_cat_frozen())
+            return 0;
+        if (pal_bonus_active())
+            return -1;
         uint32_t lvl = 0u, room = 0u;
         if (!localDownLevel(rdram, lvl, room))
             return -1;
@@ -4260,11 +4277,12 @@ namespace cith
     bool stockSyncSkipGuestAutoSave()
     {
         if (!g_rdram || kVa_MAIN_uCurLevel == 0u || kVa_LEVELEXIT_eExitState == 0u)
-            return false;
+            return currentRole() == 2;
         const uint32_t curLvl = r32(g_rdram, kVa_MAIN_uCurLevel);
         const uint32_t exitState = r32(g_rdram, kVa_LEVELEXIT_eExitState);
         const uint16_t finished = (kVa_savegamedata != 0u) ? r16(g_rdram, kVa_savegamedata + kSaveFinishedLevelOff) : 0u;
-        return pal_finish_should_skip_guest_autosave(curLvl, exitState, finished);
+        const bool skip = pal_finish_should_skip_guest_autosave(curLvl, exitState, finished);
+        return skip || currentRole() == 2;
     }
 
 } // namespace cith
@@ -4386,8 +4404,6 @@ extern "C"
             return;
         w16(g_rdram, kVa_savegamedata + kSaveLevelRecBaseOff + level * kSaveLevelRecStride + kSaveMagicOff,
             static_cast<uint16_t>(total));
-        if (kVa_MAIN_uCurLevel != 0u && kVa_MAINHUD_uMagicCollected != 0u && r32(g_rdram, kVa_MAIN_uCurLevel) == level)
-            w32(g_rdram, kVa_MAINHUD_uMagicCollected, total);
     }
 
     unsigned pal_magic_stock_value(PalMagicKey key)
@@ -4410,8 +4426,6 @@ extern "C"
             return;
         w16(g_rdram, kVa_savegamedata + kSaveLevelRecBaseOff + level * kSaveLevelRecStride + kSaveClapperOff,
             static_cast<uint16_t>(total));
-        if (kVa_MAIN_uCurLevel != 0u && kVa_MAINHUD_uClappersCollected != 0u && r32(g_rdram, kVa_MAIN_uCurLevel) == level)
-            w32(g_rdram, kVa_MAINHUD_uClappersCollected, total);
     }
 
     // Xbox pal-magic-stock.c: the lives target is the shared count as it is (0 is a real value), and
@@ -5522,7 +5536,7 @@ extern "C"
             return false;
         if (pal_is_bonus_level(lvl))
             return g_bonusStartHeld || bonusCatWaiting(g_rdram);
-        return pal_host_pause_visible() || pal_boss_hold_cat() || pal_boss_wait_retry() ||
+        return pal_host_pause_visible() || pal_boss_hold_cat() ||
                (currentRole() == 2 && pal_pause_menu_open());
     }
 
@@ -5557,7 +5571,6 @@ extern "C"
     {
         if (!key || !g_rdram || kVa_savegamedata == 0u)
             return;
-        const uint32_t curLvl = (kVa_MAIN_uCurLevel != 0u) ? r32(g_rdram, kVa_MAIN_uCurLevel) : 0u;
         for (uint32_t lvl = 3u; lvl < kLevelCount; ++lvl)
         {
             const uint32_t recVa = kVa_savegamedata + kSaveLevelRecBaseOff + lvl * kSaveLevelRecStride;
@@ -5567,19 +5580,6 @@ extern "C"
                 w8(g_rdram, recVa + kSaveKeysHeldOff, static_cast<uint8_t>(r8(g_rdram, recVa + kSaveKeysHeldOff) | addHeld));
             if (addDoor)
                 w8(g_rdram, recVa + kSaveKeysDoorOff, static_cast<uint8_t>(r8(g_rdram, recVa + kSaveKeysDoorOff) | addDoor));
-        }
-        if (curLvl >= 3u && curLvl < kLevelCount && kVa_MAINHUD_uKeysCollected != 0u)
-        {
-            const uint32_t base = curLvl - (curLvl % 3u);
-            const uint8_t held = r8(g_rdram, kVa_savegamedata + kSaveLevelRecBaseOff + base * kSaveLevelRecStride + kSaveKeysHeldOff) |
-                                 r8(g_rdram, kVa_savegamedata + kSaveLevelRecBaseOff + (base + 1u) * kSaveLevelRecStride + kSaveKeysHeldOff);
-            const uint8_t door = r8(g_rdram, kVa_savegamedata + kSaveLevelRecBaseOff + base * kSaveLevelRecStride + kSaveKeysDoorOff) |
-                                 r8(g_rdram, kVa_savegamedata + kSaveLevelRecBaseOff + (base + 1u) * kSaveLevelRecStride + kSaveKeysDoorOff);
-            const uint8_t mask = static_cast<uint8_t>((held & ~door) & 0x0Fu);
-            unsigned cnt = 0u;
-            for (unsigned b = 0u; b < 4u; ++b)
-                cnt += (mask >> b) & 1u;
-            w32(g_rdram, kVa_MAINHUD_uKeysCollected, cnt);
         }
     }
 
@@ -5680,14 +5680,6 @@ extern "C"
                     retireActorFromLists(g_rdram, actor, kVa_PICKUP_pLiveList, kVa_PICKUP_pDeadList);
                 }
             }
-        }
-        if (kVa_MAIN_uCurLevel != 0u && kVa_MAINHUD_uKeysCollected != 0u && r32(g_rdram, kVa_MAIN_uCurLevel) == level)
-        {
-            const uint8_t mask = static_cast<uint8_t>((acquired & ~inserted) & 0x0Fu);
-            unsigned cnt = 0u;
-            for (unsigned b = 0u; b < 4u; ++b)
-                cnt += (mask >> b) & 1u;
-            w32(g_rdram, kVa_MAINHUD_uKeysCollected, cnt);
         }
     }
 
