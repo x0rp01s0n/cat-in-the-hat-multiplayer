@@ -1,0 +1,31 @@
+diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
+index 6a3f584..a8063be 100644
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -1296,6 +1296,26 @@ static VshCacheEntry *compile_shader(const DWORD *microcode, int num_insns,
+     entry->vs          = vs;
+     entry->inputs_read = program.inputs_read;
+     entry->proj_reg    = g_emit_proj_reg;
++    /* A named register may be read for something other than projection.
++     * Prefer a named matrix column used in the dot product that actually
++     * writes clip X, e.g. Cat's skinned programs read c96 for their bone
++     * palette but project through c54 (or c102 for the particle program). */
++    for (int i = 0; i < program.length; ++i) {
++        const NV2AVshInstruction *inst = &program.insns[i];
++        const NV2AVshDstOperand *dst = &inst->mac_dst;
++        if ((inst->mac_op != NV2A_VSH_MAC_DPH && inst->mac_op != NV2A_VSH_MAC_DP4) ||
++            !((dst->output_reg == NV2A_VSH_OUT_POS && (dst->output_mask & 8)) ||
++              (dst->temp_reg == 12 && (dst->write_mask & 8))))
++            continue;
++        for (int j = 0; j < 2; ++j) {
++            const NV2AVshSrcOperand *src = &inst->mac_src[j];
++            if (src->reg_type == NV2A_VSH_REG_CONST && !src->rel_addr &&
++                d3d8_vsh_is_projection_reg(src->reg_index)) {
++                entry->proj_reg = src->reg_index;
++                break;
++            }
++        }
++    }
+     entry->pos_input   = g_emit_pos_input;
+     entry->pos_scale   = g_emit_pos_scale;
+     entry->pos_offset  = g_emit_pos_offset;

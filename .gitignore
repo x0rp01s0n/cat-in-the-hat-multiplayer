@@ -1,0 +1,44 @@
+# Local game media, installations, and runtime state.
+/Cat/
+/CatXbox/
+/.cith-media/
+/.wine/
+/.wine-archive-test/
+/sd/
+/cathat.ico
+/cathut.png
+*.[iI][sS][oO]
+*.[xX][iI][sS][oO]
+*.[xX][bB][eE]
+*.[wW][aA][dD]
+*.[iI][gG][bB]
+*.sav
+
+# Build output, caches, and captures.
+out/
+build/
+__pycache__/
+*.py[cod]
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+*.app
+*.lnk
+*.log
+*.core
+
+# Local configuration, scratch notes, and assistant state.
+.env
+.env.*
+!.env.example
+coop/coopnet_local_config.h
+coopnet_endpoint.txt
+.claude/
+HANDOFF.md
+PS2_PARITY.md
+w2.txt
+/rite_line(*

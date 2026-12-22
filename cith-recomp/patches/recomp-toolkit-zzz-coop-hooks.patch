@@ -1,0 +1,200 @@
+diff --git a/src/d3d/rhi.h b/src/d3d/rhi.h
+--- a/src/d3d/rhi.h
++++ b/src/d3d/rhi.h
+@@ -504,6 +504,20 @@
+ RhiView *rhi_d3d11_wrap_view(void *id3d11_view, uint32_t kind);  /* AddRefs it */
+ RhiImage *rhi_d3d11_wrap_image(void *id3d11_resource);           /* AddRefs it */
+ 
++typedef struct RhiHooks {
++    RhiShader *(*shader_create)(uint32_t stage, const RhiShaderSource *src, char *err, size_t err_len,
++                                RhiShader *(*next)(uint32_t, const RhiShaderSource *, char *, size_t));
++    void (*device_destroy)(void (*next)(void));
++    void (*set_shader)(uint32_t stage, RhiShader *s, void (*next)(uint32_t, RhiShader *));
++    void (*set_blend_state)(RhiBlendState *s, const float factor[4], uint32_t sample_mask,
++                            void (*next)(RhiBlendState *, const float[4], uint32_t));
++} RhiHooks;
++void rhi_set_hooks(const RhiHooks *hooks);
++RhiShader *rhi_real_shader_create(uint32_t stage, const RhiShaderSource *src, char *err, size_t err_len);
++void rhi_real_device_destroy(void);
++void rhi_real_set_shader(uint32_t stage, RhiShader *s);
++void rhi_real_set_blend_state(RhiBlendState *s, const float f[4], uint32_t mask);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/d3d/rhi.c b/src/d3d/rhi.c
+--- a/src/d3d/rhi.c
++++ b/src/d3d/rhi.c
+@@ -90,7 +90,14 @@
+     }
+     return -1;
+ }
+-void     rhi_device_destroy(void)                      { if (g_rhi) g_rhi->device_destroy(); }
++static RhiHooks g_rhi_hooks;
++void rhi_set_hooks(const RhiHooks *hooks) { if (hooks) g_rhi_hooks = *hooks; else memset(&g_rhi_hooks, 0, sizeof g_rhi_hooks); }
++void     rhi_real_device_destroy(void)                 { if (g_rhi) g_rhi->device_destroy(); }
++void     rhi_device_destroy(void)
++{
++    if (g_rhi_hooks.device_destroy) { g_rhi_hooks.device_destroy(rhi_real_device_destroy); return; }
++    rhi_real_device_destroy();
++}
+ int      rhi_device_ready(void)                        { return g_rhi && g_rhi->device_ready(); }
+ RhiView *rhi_swapchain_view(void)                      { return g_rhi ? g_rhi->swapchain_view() : NULL; }
+ int      rhi_swapchain_resize(uint32_t w, uint32_t h)  { return g_rhi ? g_rhi->swapchain_resize(w, h) : -1; }
+@@ -199,9 +206,14 @@
+     return block ? (height + 3) / 4 : height;
+ }
+ 
++RhiShader *rhi_real_shader_create(uint32_t stage, const RhiShaderSource *src, char *err, size_t err_len)
++{
++    return g_rhi->shader_create(stage, src, err, err_len);
++}
+ RhiShader *rhi_shader_create(uint32_t stage, const RhiShaderSource *src, char *err, size_t err_len)
+ {
+-    return g_rhi->shader_create(stage, src, err, err_len);
++    if (g_rhi_hooks.shader_create) return g_rhi_hooks.shader_create(stage, src, err, err_len, rhi_real_shader_create);
++    return rhi_real_shader_create(stage, src, err, err_len);
+ }
+ void rhi_shader_destroy(RhiShader *s) { if (s) g_rhi->shader_destroy(s); }
+ RhiVertexLayout *rhi_vertex_layout_create(const RhiVertexElement *e, uint32_t n, const RhiShader *vs)
+@@ -232,14 +244,24 @@
+     g_rhi->set_vertex_buffer(slot, b, stride, offset);
+ }
+ void rhi_set_index_buffer(RhiBuffer *b, uint32_t bits, uint32_t offset) { g_rhi->set_index_buffer(b, bits, offset); }
+-void rhi_set_shader(uint32_t stage, RhiShader *s)             { g_rhi->set_shader(stage, s); }
++void rhi_real_set_shader(uint32_t stage, RhiShader *s)        { g_rhi->set_shader(stage, s); }
++void rhi_set_shader(uint32_t stage, RhiShader *s)
++{
++    if (g_rhi_hooks.set_shader) { g_rhi_hooks.set_shader(stage, s, rhi_real_set_shader); return; }
++    rhi_real_set_shader(stage, s);
++}
+ void rhi_set_uniform_buffers(uint32_t stage, uint32_t slot, uint32_t n, RhiBuffer *const *b)
+ {
+     g_rhi->set_uniform_buffers(stage, slot, n, b);
+ }
+ void rhi_set_textures(uint32_t slot, uint32_t n, RhiView *const *v)     { g_rhi->set_textures(slot, n, v); }
+ void rhi_set_samplers(uint32_t slot, uint32_t n, RhiSampler *const *s)  { g_rhi->set_samplers(slot, n, s); }
+-void rhi_set_blend_state(RhiBlendState *s, const float f[4], uint32_t mask) { g_rhi->set_blend_state(s, f, mask); }
++void rhi_real_set_blend_state(RhiBlendState *s, const float f[4], uint32_t mask) { g_rhi->set_blend_state(s, f, mask); }
++void rhi_set_blend_state(RhiBlendState *s, const float f[4], uint32_t mask)
++{
++    if (g_rhi_hooks.set_blend_state) { g_rhi_hooks.set_blend_state(s, f, mask, rhi_real_set_blend_state); return; }
++    rhi_real_set_blend_state(s, f, mask);
++}
+ void rhi_set_depth_state(RhiDepthState *s, uint32_t ref)      { g_rhi->set_depth_state(s, ref); }
+ void rhi_set_raster_state(RhiRasterState *s)                  { g_rhi->set_raster_state(s); }
+ void rhi_draw(uint32_t n, uint32_t first)                     { g_rhi->draw(n, first); }
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -405,9 +405,28 @@
+     return 1;
+ }
+ 
++static int (*g_recomp_menu_click_hook)(float *x, float *y, int (*next)(float *, float *));
++static int (*g_recomp_win32_text_hook)(uint32_t msg, uint32_t wp, uint32_t lp);
++
++void recomp_set_menu_click_hook(int (*hook)(float *x, float *y, int (*next)(float *, float *)))
++{
++    g_recomp_menu_click_hook = hook;
++}
++
++void recomp_set_win32_text_hook(int (*hook)(uint32_t msg, uint32_t wp, uint32_t lp))
++{
++    g_recomp_win32_text_hook = hook;
++}
++
++int recomp_real_menu_take_click(float *x, float *y)
++{
++    return take_menu_click(x, y, 0);
++}
++
+ int recomp_menu_take_click(float *x, float *y)
+ {
+-    return take_menu_click(x, y, 0);
++    if (g_recomp_menu_click_hook) return g_recomp_menu_click_hook(x, y, recomp_real_menu_take_click);
++    return recomp_real_menu_take_click(x, y);
+ }
+ 
+ /* Invert a 4:3 control anchored to the nearer side of the wide frame. */
+@@ -589,7 +608,13 @@
+         if (g_mouse_captured)
+             shadow_mouse_clip(hwnd);
+         break;
++    case WM_CHAR:
++        if (g_recomp_win32_text_hook && g_recomp_win32_text_hook(msg, (uint32_t)wp, (uint32_t)lp))
++            return 0;
++        break;
+     case WM_KEYDOWN:
++        if (g_recomp_win32_text_hook && g_recomp_win32_text_hook(msg, (uint32_t)wp, (uint32_t)lp))
++            return 0;
+         if (!(lp & (1 << 30)) && GetFocus() == hwnd && wp != VK_F9 && wp != VK_F10 &&
+             wp != VK_F11 && wp != VK_LWIN && wp != VK_RWIN &&
+             GetKeyState(VK_LWIN) >= 0 && GetKeyState(VK_RWIN) >= 0)
+@@ -3580,7 +3605,7 @@
+     g_eax = saved_eax;
+ }
+ 
+-HLE_EXPORT(D3DDevice_Swap)
++static void real_d3d_device_swap(void)
+ {
+     static int seen;
+     /* D3DSWAP_BYPASSCOPY (0x2) without D3DSWAP_FINISH (0x4) is the first half
+@@ -3644,6 +3669,22 @@
+     }
+     run_swap_callback();
+     frame_end_shadow();
++}
++
++static void (*g_recomp_d3d_swap_hook)(void (*next)(void));
++
++void recomp_set_d3d_swap_hook(void (*hook)(void (*next)(void)))
++{
++    g_recomp_d3d_swap_hook = hook;
++}
++
++HLE_EXPORT(D3DDevice_Swap)
++{
++    if (g_recomp_d3d_swap_hook) {
++        g_recomp_d3d_swap_hook(real_d3d_device_swap);
++        return;
++    }
++    real_d3d_device_swap();
+ }
+ 
+ /* HRESULT D3DDevice_Present(const RECT *src, const RECT *dst,
+diff --git a/src/hle/hle_d3d8_vertex.c b/src/hle/hle_d3d8_vertex.c
+--- a/src/hle/hle_d3d8_vertex.c
++++ b/src/hle/hle_d3d8_vertex.c
+@@ -1438,7 +1438,7 @@
+ 
+ /* void D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE PrimitiveType,
+  *     UINT VertexCount, const WORD *pIndexData)                             */
+-HLE_EXPORT(D3DDevice_DrawIndexedVertices)
++static void real_d3d_draw_indexed_vertices(void)
+ {
+     static int seen;
+     uint32_t xpt = HLE_ARG(0);
+@@ -1502,6 +1502,22 @@
+     }
+ }
+ 
++static void (*g_recomp_d3d_draw_indexed_hook)(void (*next)(void));
++
++void recomp_set_d3d_draw_indexed_hook(void (*hook)(void (*next)(void)))
++{
++    g_recomp_d3d_draw_indexed_hook = hook;
++}
++
++HLE_EXPORT(D3DDevice_DrawIndexedVertices)
++{
++    if (g_recomp_d3d_draw_indexed_hook) {
++        g_recomp_d3d_draw_indexed_hook(real_d3d_draw_indexed_vertices);
++        return;
++    }
++    real_d3d_draw_indexed_vertices();
++}
++
+ static void forward_constants(uint32_t reg, uint32_t data, uint32_t count)
+ {
+     if (!hle_d3d8_shadow_device() || !data || !count || reg >= MAX_CONSTANT_REGISTERS)

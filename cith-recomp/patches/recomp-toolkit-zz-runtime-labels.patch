@@ -1,0 +1,387 @@
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -3514,5 +3514,5 @@
+ 
+     if (g_memory_base) {
+-        fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
++        fprintf(stderr, "Guest memory: already initialized\n");
+         return FALSE;
+     }
+@@ -3533,5 +3533,5 @@
+ 
+     if (g_memory_base) {
+-        fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
++        fprintf(stderr, "Guest memory: already initialized\n");
+         return FALSE;
+     }
+@@ -3622,5 +3622,5 @@
+     );
+     if (!g_mapping_handle) {
+-        fprintf(stderr, "xbox_MemoryLayoutInit: CreateFileMapping failed (error %lu)\n",
++        fprintf(stderr, "Guest memory: CreateFileMapping failed (error %lu)\n",
+                 GetLastError());
+         return FALSE;
+@@ -3656,5 +3656,5 @@
+                                             0, 0, g_memory_size, arena);
+         if (!g_memory_base)
+-            fprintf(stderr, "xbox_MemoryLayoutInit: could not reserve the 4 GB "
++            fprintf(stderr, "Guest memory: could not reserve the 4 GB "
+                     "guest arena (%s)\n", arena ? "RAM view failed" : "no address space");
+         else
+@@ -3696,5 +3696,5 @@
+ 
+     if (!g_memory_base) {
+-        fprintf(stderr, "xbox_MemoryLayoutInit: failed to map base view (%zu KB)\n",
++        fprintf(stderr, "Guest memory: failed to map base view (%zu KB)\n",
+                 g_memory_size / 1024);
+         CloseHandle(g_mapping_handle);
+@@ -3737,8 +3737,8 @@
+ 
+     if (g_memory_offset == 0) {
+-        fprintf(stderr, "xbox_MemoryLayoutInit: mapped %zu KB at 0x%08X (original Xbox address)\n",
++        fprintf(stderr, "Guest memory: mapped %zu KB at 0x%08X (original guest address)\n",
+                 g_memory_size / 1024, XBOX_MAP_START);
+     } else {
+-        fprintf(stderr, "xbox_MemoryLayoutInit: mapped %zu KB at 0x%p (offset %+td from Xbox base)\n",
++        fprintf(stderr, "Guest memory: mapped %zu KB at %p (offset %+td from guest base)\n",
+                 g_memory_size / 1024, g_memory_base, g_memory_offset);
+     }
+@@ -3767,5 +3767,5 @@
+             header_size = (DWORD)xbe_size;
+         memcpy(XBOX_VA(XBOX_BASE_ADDRESS), xbe, header_size);
+-        fprintf(stderr, "  XBE header: %u bytes at %p (Xbox VA 0x%08X)\n",
++        fprintf(stderr, "  XBE header: %u bytes at %p (guest VA 0x%08X)\n",
+                 header_size, XBOX_VA(XBOX_BASE_ADDRESS), XBOX_BASE_ADDRESS);
+     }
+@@ -3925,5 +3925,5 @@
+             }
+             xbox_kernel_set_thunk_address(thunk_va, thunk_count);
+-            fprintf(stderr, "  Kernel thunks: %u entries at Xbox VA 0x%08X\n",
++            fprintf(stderr, "  Kernel thunks: %u entries at guest VA 0x%08X\n",
+                     thunk_count, thunk_va);
+         } else {
+@@ -3990,5 +3990,5 @@
+      */
+     g_esp = XBOX_STACK_TOP;
+-    fprintf(stderr, "  Stack: %u KB at Xbox VA 0x%08X (ESP = 0x%08X)\n",
++    fprintf(stderr, "  Stack: %u KB at guest VA 0x%08X (ESP = 0x%08X)\n",
+             XBOX_STACK_SIZE / 1024, XBOX_STACK_BASE, g_esp);
+ 
+@@ -4180,5 +4180,5 @@
+             );
+         if (g_contig_memory) {
+-            fprintf(stderr, "  Contiguous window: %u MB at Xbox VA 0x%08X\n",
++            fprintf(stderr, "  Contiguous window: %u MB at guest VA 0x%08X\n",
+                     XBOX_CONTIG_SIZE / (1024 * 1024), XBOX_CONTIG_BASE);
+         } else {
+@@ -4250,5 +4250,5 @@
+ 
+         if (g_nv2a_memory) {
+-            fprintf(stderr, "  NV2A register aperture: %u MB at Xbox VA "
++            fprintf(stderr, "  NV2A register aperture: %u MB at guest VA "
+                     "0x%08X (zeroed, no register semantics)\n",
+                     XBOX_NV2A_SIZE / (1024 * 1024), XBOX_NV2A_BASE);
+@@ -4392,5 +4392,5 @@
+                 }
+             }
+-            fprintf(stderr, "  MCPX device aperture: %u MB at Xbox VA "
++            fprintf(stderr, "  MCPX device aperture: %u MB at guest VA "
+                     "0x%08X (APU/AC97/USB/NIC, zeroed)\n",
+                     XBOX_MCPX_SIZE / (1024 * 1024), XBOX_MCPX_BASE);
+@@ -4418,5 +4418,5 @@
+         );
+         if (g_flash_memory) {
+-            fprintf(stderr, "  Flash ROM aperture: %u MB at Xbox VA "
++            fprintf(stderr, "  Flash ROM aperture: %u MB at guest VA "
+                     "0x%08X (zeroed, not a real BIOS image)\n",
+                     XBOX_FLASH_SIZE / (1024 * 1024), XBOX_FLASH_BASE);
+@@ -4458,8 +4458,8 @@
+             memset(g_kernel_memory, 0, KERNEL_PAGE_SIZE);
+             *(uint32_t *)((uint8_t *)g_kernel_memory + 0x3C) = 0x80;  /* e_lfanew */
+-            fprintf(stderr, "  Kernel: fake PE header at Xbox VA 0x%08X (native %p)\n",
++            fprintf(stderr, "  Kernel: fake PE header at guest VA 0x%08X (native %p)\n",
+                     XBOX_KERNEL_BASE, g_kernel_memory);
+         } else {
+-            fprintf(stderr, "  WARNING: could not map Xbox kernel VA 0x%08X\n",
++            fprintf(stderr, "  WARNING: could not map guest kernel VA 0x%08X\n",
+                     XBOX_KERNEL_BASE);
+         }
+@@ -4469,5 +4469,5 @@
+ 
+     /* Initialize the dynamic heap. */
+-    fprintf(stderr, "  Heap: %u MB at Xbox VA 0x%08X-0x%08X\n",
++    fprintf(stderr, "  Heap: %u MB at guest VA 0x%08X-0x%08X\n",
+             (unsigned)((XBOX_HEAP_TOP - XBOX_HEAP_BASE) / (1024 * 1024)),
+             XBOX_HEAP_BASE, XBOX_HEAP_TOP);
+@@ -4650,5 +4650,5 @@
+                              : "could not be mapped");
+             }
+-            fprintf(stderr, "  Tiled aperture: %u MB at Xbox VA 0x%08X"
++            fprintf(stderr, "  Tiled aperture: %u MB at guest VA 0x%08X"
+                     " (aliases the contiguous window)\n",
+                     (unsigned)(tiled_size / (1024 * 1024)),   /* what was mapped, capped at the window */
+@@ -4661,5 +4661,5 @@
+     }
+ 
+-    fprintf(stderr, "xbox_MemoryLayoutInit: complete\n");
++    fprintf(stderr, "Guest memory: complete\n");
+     return TRUE;
+ }
+@@ -4728,5 +4728,5 @@
+         g_mapping_handle = NULL;
+     }
+-    fprintf(stderr, "xbox_MemoryLayoutShutdown: released\n");
++    fprintf(stderr, "Guest memory: released\n");
+ }
+ 
+@@ -5470,5 +5470,5 @@
+ 
+     if (result + size > XBOX_HEAP_TOP) {
+-        fprintf(stderr, "xbox_HeapAlloc: out of memory (requested %u, used %u/%u)\n",
++        fprintf(stderr, "Guest heap: out of memory (requested %u, used %u/%u)\n",
+                 size, g_heap_next - XBOX_HEAP_BASE,
+                 (unsigned)(XBOX_HEAP_TOP - XBOX_HEAP_BASE));
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -413,5 +413,5 @@
+     }
+ 
+-    fprintf(stderr, "  Kernel data exports: initialized at Xbox VA 0x%08X\n",
++    fprintf(stderr, "  Kernel data exports: initialized at guest VA 0x%08X\n",
+             XBOX_KERNEL_DATA_BASE);
+ }
+@@ -841,5 +841,5 @@
+ 
+     if (KERNEL_LOG_ON_HALF()) {
+-        fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemory: size=%u → Xbox VA 0x%08X\n",
++        fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemory: size=%u → guest VA 0x%08X\n",
+                 size, xbox_va);
+         fflush(stderr);
+@@ -929,5 +929,5 @@
+         if (KERNEL_LOG_ON_HALF()) {
+             fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemoryEx: size=%u "
+-                    "pinned phys 0x%08X -> Xbox VA 0x%08X (zeroed)\n",
++                    "pinned phys 0x%08X -> guest VA 0x%08X (zeroed)\n",
+                     size, low, xbox_va);
+             fflush(stderr);
+@@ -941,5 +941,5 @@
+ 
+     if (KERNEL_LOG_ON_HALF()) {
+-        fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemoryEx: size=%u align=%u → Xbox VA 0x%08X\n",
++        fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemoryEx: size=%u align=%u → guest VA 0x%08X\n",
+                 size, align, xbox_va);
+         fflush(stderr);
+@@ -1656,5 +1656,5 @@
+ 
+     if (KERNEL_LOG_ON()) {
+-        fprintf(stderr, "  [KERNEL] ExAllocatePool: size=%u → Xbox VA 0x%08X\n",
++        fprintf(stderr, "  [KERNEL] ExAllocatePool: size=%u → guest VA 0x%08X\n",
+                 size, xbox_va);
+         fflush(stderr);
+@@ -1671,5 +1671,5 @@
+ 
+     if (KERNEL_LOG_ON()) {
+-        fprintf(stderr, "  [KERNEL] ExAllocatePoolWithTag: size=%u tag='%c%c%c%c' → Xbox VA 0x%08X\n",
++        fprintf(stderr, "  [KERNEL] ExAllocatePoolWithTag: size=%u tag='%c%c%c%c' → guest VA 0x%08X\n",
+                 size,
+                 (char)(tag & 0xFF), (char)((tag >> 8) & 0xFF),
+@@ -5905,5 +5905,5 @@
+     uint32_t xbox_va = xbox_HeapAlloc(num_bytes, 4096);
+ 
+-    fprintf(stderr, "  [KERNEL] MmMapIoSpace: phys=0x%08X size=%u → Xbox VA 0x%08X\n",
++    fprintf(stderr, "  [KERNEL] MmMapIoSpace: phys=0x%08X size=%u → guest VA 0x%08X\n",
+             phys_addr, num_bytes, xbox_va);
+     fflush(stderr);
+@@ -11772,5 +11772,5 @@
+         if (_after != _watch_before) {
+             fprintf(stderr,
+-                    "  [KWATCH] ordinal %u changed Xbox VA 0x%08X: "
++                    "  [KWATCH] ordinal %u changed guest VA 0x%08X: "
+                     "%08X -> %08X\n",
+                     ordinal, g_kernel_watch_va, _watch_before, _after);
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -241,5 +241,5 @@
+     /* The rest of the disk. Partition 0 is the whole raw device, 2 holds
+      * system data, and 3-5 are the per-title caches behind X:, Y: and Z:.
+-     * Without these the path layer reported "Unrecognized Xbox path" and
++     * Without these the path layer reported "Unrecognized guest path" and
+      * NtOpenFile returned STATUS_OBJECT_PATH_NOT_FOUND; DSTEAL_JP probes
+      * partition0 at startup and treats the failure as fatal.
+@@ -1277,5 +1277,5 @@
+             mkdir_p(dir);
+         }
+-        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Unrecognized Xbox path: %s -> %s",
++        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "Unrecognized guest path: %s -> %s",
+                  xbox_path, host_path_buf);
+         return TRUE;
+diff --git a/src/kernel/kernel_thunks.c b/src/kernel/kernel_thunks.c
+--- a/src/kernel/kernel_thunks.c
++++ b/src/kernel/kernel_thunks.c
+@@ -507,5 +507,5 @@
+ {
+     xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
+-        "=== Xbox Kernel Replacement Layer shutting down ===");
++        "=== Game runtime shutting down ===");
+ 
+     /* Close log file */
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -1261,5 +1261,5 @@
+ #define XBOX_LOG_OB      "OB"
+ #define XBOX_LOG_CRYPTO  "CRYPTO"
+-#define XBOX_LOG_XBOX    "XBOX"
++#define XBOX_LOG_XBOX    "GUEST"
+ #define XBOX_LOG_THUNK   "THUNK"
+ #define XBOX_LOG_PATH    "PATH"
+diff --git a/src/kernel/xbox_console_id.c b/src/kernel/xbox_console_id.c
+--- a/src/kernel/xbox_console_id.c
++++ b/src/kernel/xbox_console_id.c
+@@ -446,5 +446,5 @@
+                 return 1;
+             }
+-            fprintf(stderr, "[XBOX] console identity: could not generate one in %s "
++            fprintf(stderr, "[CONSOLE] console identity: could not generate one in %s "
+                             "(%s); the made-up console instead\n", out,
+                     file_in_dir(out, "hd_key.txt") || file_in_dir(out, "hddinfo.txt")
+@@ -468,7 +468,7 @@
+     if (!find_dir(dir, sizeof dir, &how)) {
+         if (how && strcmp(how, "off") == 0)
+-            fprintf(stderr, "[XBOX] console identity: off (console_dir = off)\n");
++            fprintf(stderr, "[CONSOLE] console identity: off (console_dir = off)\n");
+         else if (how)
+-            fprintf(stderr, "[XBOX] console identity: no eeprom.bin in console_dir "
++            fprintf(stderr, "[CONSOLE] console identity: no eeprom.bin in console_dir "
+                             "%s; the made-up console instead\n", dir);
+         return 0;
+@@ -477,5 +477,5 @@
+     id->generated = file_in_dir(dir, "generated");
+     if (strcmp(how, "generated now") == 0)
+-        fprintf(stderr, "[XBOX] console identity: generated a console for this "
++        fprintf(stderr, "[CONSOLE] console identity: generated a console for this "
+                         "install in %s (console_identity = generate, the default "
+                         "with syslink = nat). It is kept for good: Insignia knows "
+@@ -492,5 +492,5 @@
+         fclose(f);
+     if (got != sizeof id->eeprom) {
+-        fprintf(stderr, "[XBOX] console identity: %s is not a 256-byte EEPROM; "
++        fprintf(stderr, "[CONSOLE] console identity: %s is not a 256-byte EEPROM; "
+                         "not used\n", path);
+         return 0;
+@@ -500,5 +500,5 @@
+         xbox_eeprom_checksum(id->eeprom + EE_USER, EE_USER_END - EE_USER) !=
+             le32(id->eeprom + EE_USER_SUM)) {
+-        fprintf(stderr, "[XBOX] console identity: %s fails its checksums (not an "
++        fprintf(stderr, "[CONSOLE] console identity: %s fails its checksums (not an "
+                         "EEPROM backup, or damaged); not used\n", path);
+         return 0;
+@@ -507,5 +507,5 @@
+     for (i = 0; i < 12; i++)
+         if (!isdigit((unsigned char)id->serial[i])) {
+-            fprintf(stderr, "[XBOX] console identity: %s has no serial number; "
++            fprintf(stderr, "[CONSOLE] console identity: %s has no serial number; "
+                             "not used\n", path);
+             return 0;
+@@ -548,9 +548,9 @@
+         static const uint8_t zero[16];
+         if (memcmp(id->hd_key, zero, 16) == 0)
+-            fprintf(stderr, "[XBOX] console identity: the HDD key is all zeros; "
++            fprintf(stderr, "[CONSOLE] console identity: the HDD key is all zeros; "
+                             "Insignia refuses such a console\n");
+     }
+ 
+-    fprintf(stderr, "[XBOX] console identity from %s (%s): eeprom.bin, Ethernet "
++    fprintf(stderr, "[CONSOLE] console identity from %s (%s): eeprom.bin, Ethernet "
+                     "address %02X:%02X:%02X:..., %s%s%s\n",
+             dir, how, id->mac[0], id->mac[1], id->mac[2],
+@@ -634,5 +634,5 @@
+     fclose(f);
+     if (got != N || !any_account(from)) {
+-        fprintf(stderr, "[XBOX] Xbox Live accounts: none in %s (a backup from "
++        fprintf(stderr, "[CONSOLE] Xbox Live accounts: none in %s (a backup from "
+                         "before signing up?)\n", path);
+         return;
+@@ -641,5 +641,5 @@
+     f = fopen(image_path, "r+b");
+     if (!f) {
+-        fprintf(stderr, "[XBOX] Xbox Live accounts: cannot open %s\n", image_path);
++        fprintf(stderr, "[CONSOLE] Xbox Live accounts: cannot open %s\n", image_path);
+         return;
+     }
+@@ -650,5 +650,5 @@
+          * different accounts are worth a word. */
+         if (memcmp(onto + SECTOR, from + SECTOR, N - SECTOR) != 0)
+-            fprintf(stderr, "[XBOX] Xbox Live accounts: the disk already has its "
++            fprintf(stderr, "[CONSOLE] Xbox Live accounts: the disk already has its "
+                             "own, kept (console_accounts = replace takes "
+                             "disk.bin's)\n");
+@@ -658,5 +658,5 @@
+         fwrite(from, 1, N, f) != N) {
+         fclose(f);
+-        fprintf(stderr, "[XBOX] Xbox Live accounts: cannot write %s\n", image_path);
++        fprintf(stderr, "[CONSOLE] Xbox Live accounts: cannot write %s\n", image_path);
+         return;
+     }
+@@ -667,5 +667,5 @@
+         users += k == 2;
+     }
+-    fprintf(stderr, "[XBOX] Xbox Live accounts copied from disk.bin onto the "
++    fprintf(stderr, "[CONSOLE] Xbox Live accounts copied from disk.bin onto the "
+                     "disk (sectors %d-%d): %d machine account, %d user "
+                     "account%s\n", ACCT_FIRST, ACCT_LAST, machine, users,
+diff --git a/src/d3d/rhi_vulkan.c b/src/d3d/rhi_vulkan.c
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -1247,6 +1247,6 @@
+     if (V.validation)
+         exts[next++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+-    app.pApplicationName = "xboxrecomp";
+-    app.pEngineName = "xboxrecomp";
++    app.pApplicationName = "Recomp";
++    app.pEngineName = "Recomp";
+     app.apiVersion = VK_API_VERSION_1_3;
+     ici.pApplicationInfo = &app;
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -748,5 +748,5 @@
+     }
+     req->hwnd = CreateWindowExA(ex_style, wc.lpszClassName,
+-                              "xboxrecomp - D3D8 replacement (shadow)",
++                              "Recomp - D3D8 replacement (shadow)",
+                               WS_OVERLAPPEDWINDOW,
+                               CW_USEDEFAULT, CW_USEDEFAULT,
+diff --git a/src/host/host_sdl.c b/src/host/host_sdl.c
+--- a/src/host/host_sdl.c
++++ b/src/host/host_sdl.c
+@@ -363,5 +363,5 @@
+     if (background)
+         flags |= SDL_WINDOW_NOT_FOCUSABLE;
+-    w->sdl = SDL_CreateWindow(req->title ? req->title : "xboxrecomp",
++    w->sdl = SDL_CreateWindow(req->title ? req->title : "Recomp",
+                               req->width, req->height, flags);
+     if (!w->sdl) {
+diff --git a/src/video/fb_present.c b/src/video/fb_present.c
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -143,5 +143,5 @@
+     r.left = 0; r.top = 0; r.right = (LONG)s_fb_width; r.bottom = (LONG)s_fb_height;
+     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+-    hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
++    hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Recomp - Framebuffer",
+                            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                            CW_USEDEFAULT, CW_USEDEFAULT,
+diff --git a/src/video/video_pump.c b/src/video/video_pump.c
+--- a/src/video/video_pump.c
++++ b/src/video/video_pump.c
+@@ -51,5 +51,5 @@
+     r.left = 0; r.top = 0; r.right = VP_WINDOW_W; r.bottom = VP_WINDOW_H;
+     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+-    return CreateWindowExA(0, "XboxRecompVideo", "Xbox Recomp - Video",
++    return CreateWindowExA(0, "XboxRecompVideo", "Recomp - Video",
+                            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                            CW_USEDEFAULT, CW_USEDEFAULT,

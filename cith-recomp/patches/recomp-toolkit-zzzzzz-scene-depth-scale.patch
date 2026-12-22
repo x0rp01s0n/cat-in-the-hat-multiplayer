@@ -1,0 +1,84 @@
+diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+index f86f923..0453487 100644
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -1965,7 +1965,7 @@ static HRESULT __stdcall dev_CreateRenderTarget(IDirect3DDevice8 *self, UINT Wid
+     (void)self; (void)Lockable;
+     RhiImageDesc td;
+     RhiImage *img;
+-    UINT sample_count;
++    UINT sample_count, hw, hh;
+ 
+     if (!ppSurface || !Width || !Height) return E_INVALIDARG;
+ 
+@@ -1993,10 +1993,14 @@ static HRESULT __stdcall dev_CreateRenderTarget(IDirect3DDevice8 *self, UINT Wid
+         }
+     }
+ 
++    hw = Width;
++    hh = Height;
++    d3d8_scene_target_size(Width, Height, &hw, &hh);
++
+     memset(&td, 0, sizeof(td));
+     td.type = RHI_IMAGE_2D;
+-    td.width = Width;
+-    td.height = Height;
++    td.width = hw;
++    td.height = hh;
+     td.depth = 1;
+     td.mip_levels = 1;
+     td.format = d3d8_to_dxgi_format(Format);
+@@ -2025,7 +2029,7 @@ static HRESULT __stdcall dev_CreateDepthStencilSurface(IDirect3DDevice8 *self, U
+     RhiImage *img;
+     RhiFormat host;
+     D3DFORMAT surface_format = Format;
+-    UINT sample_count;
++    UINT sample_count, hw, hh;
+ 
+     if (!ppSurface || !Width || !Height) return E_INVALIDARG;
+ 
+@@ -2058,10 +2062,14 @@ static HRESULT __stdcall dev_CreateDepthStencilSurface(IDirect3DDevice8 *self, U
+         }
+     }
+ 
++    hw = Width;
++    hh = Height;
++    d3d8_scene_target_size(Width, Height, &hw, &hh);
++
+     memset(&td, 0, sizeof(td));
+     td.type = RHI_IMAGE_2D;
+-    td.width = Width;
+-    td.height = Height;
++    td.width = hw;
++    td.height = hh;
+     td.depth = 1;
+     td.mip_levels = 1;
+     td.format = host;
+@@ -2156,11 +2164,22 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
+         rt_h = g_device_state.height;
+     }
+     /* D3D11 ignores a binding whose depth is not the target's size, which
+-     * would leave draws going to the previous target. */
+-    if (ds && (ds->width != rt_w || ds->height != rt_h)) {
+-        fprintf(stderr, "D3D8: SetRenderTarget with depth %ux%u for a %ux%u target\n",
+-                ds->width, ds->height, rt_w, rt_h);
+-        return E_INVALIDARG;
++     * would leave draws going to the previous target. Compare the depth's
++     * host image size so supersampled screen-sized targets match. */
++    if (ds) {
++        RhiImageDesc dd;
++        UINT ds_w, ds_h;
++
++        memset(&dd, 0, sizeof dd);
++        if (ds->image)
++            rhi_image_get_desc(ds->image, &dd);
++        ds_w = dd.width ? dd.width : ds->width;
++        ds_h = dd.height ? dd.height : ds->height;
++        if (ds_w != rt_w || ds_h != rt_h) {
++            fprintf(stderr, "D3D8: SetRenderTarget with depth %ux%u for a %ux%u target\n",
++                    ds_w, ds_h, rt_w, rt_h);
++            return E_INVALIDARG;
++        }
+     }
+     if (rt) IDirect3DSurface8_AddRef(pRenderTarget);
+     if (ds) IDirect3DSurface8_AddRef(pZStencilSurface);

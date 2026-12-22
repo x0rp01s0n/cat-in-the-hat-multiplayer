@@ -1,0 +1,224 @@
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+index 745986a..81d3136 100644
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -334,19 +334,79 @@ static struct {
+     float x, y;
+     int width, height;
+ } g_menu_click;
++static struct {
++    int down;
++    float x, y;
++    int width, height;
++} g_menu_drag;
+ 
+ void recomp_menu_click_active(uint32_t menu_cookie)
+ {
+     uint64_t now = GetTickCount64();
+ 
+     AcquireSRWLockExclusive(&g_menu_click_lock);
+-    if (!menu_cookie || menu_cookie != g_menu_cookie || now > g_menu_active_until)
++    if (!menu_cookie || menu_cookie != g_menu_cookie || now > g_menu_active_until) {
+         g_menu_click.width = 0;
++        if (!menu_cookie || menu_cookie != g_menu_cookie)
++            g_menu_drag.down = 0;
++    }
+     g_menu_cookie = menu_cookie;
+     g_menu_active_until = now + MENU_CLICK_LIFETIME_MS;
+     ReleaseSRWLockExclusive(&g_menu_click_lock);
+ }
+ 
++static void shadow_left_drag(void *user, int down, float x, float y, int width, int height)
++{
++    (void)user;
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    if (!down || width <= 0 || height <= 0) {
++        g_menu_drag.down = 0;
++    } else {
++        g_menu_drag.down = 1;
++        g_menu_drag.x = x;
++        g_menu_drag.y = y;
++        g_menu_drag.width = width;
++        g_menu_drag.height = height;
++    }
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++}
++
++int recomp_menu_pointer_drag(float *x, float *y)
++{
++    int down = 0;
++    UINT width = 0, height = 0;
++    float pixel_x = 0, pixel_y = 0;
++    D3D8DisplayFit fit;
++
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    if (g_menu_drag.down && g_menu_drag.width > 0 && g_menu_drag.height > 0) {
++        down = 1;
++        width = (UINT)g_menu_drag.width;
++        height = (UINT)g_menu_drag.height;
++        pixel_x = g_menu_drag.x;
++        pixel_y = g_menu_drag.y;
++    }
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++    if (!down || !g_shadow_width || !g_shadow_height)
++        return 0;
++    if (d3d8_display_presented_wide()) {
++        fit = d3d8_display_fit(16, 9, width, height);
++        if (d3d8_display_policy()->centre_2d) {
++            D3D8DisplayFit ui = d3d8_display_fit(g_shadow_width, g_shadow_height, fit.w, fit.h);
++            ui.x += fit.x;
++            ui.y += fit.y;
++            fit = ui;
++        }
++    } else {
++        fit = d3d8_display_fit(g_shadow_width, g_shadow_height, width, height);
++    }
++    if (fit.w <= 0 || fit.h <= 0)
++        return 0;
++    *x = (pixel_x - fit.x) / fit.w;
++    *y = (pixel_y - fit.y) / fit.h;
++    return 1;
++}
++
+ static void shadow_left_click(void *user, float x, float y, int width, int height)
+ {
+     uint64_t now = GetTickCount64();
+@@ -572,9 +632,20 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+     if (msg == WM_LBUTTONDOWN && GetFocus() == hwnd && !shadow_mouse_look()) {
+         RECT area;
+ 
++        if (GetClientRect(hwnd, &area)) {
++            float mx = (float)(short)LOWORD(lp), my = (float)(short)HIWORD(lp);
++            int mw = area.right - area.left, mh = area.bottom - area.top;
++            shadow_left_click(NULL, mx, my, mw, mh);
++            shadow_left_drag(NULL, 1, mx, my, mw, mh);
++        }
++    } else if (msg == WM_MOUSEMOVE && (wp & MK_LBUTTON) && GetFocus() == hwnd && !shadow_mouse_look()) {
++        RECT area;
++
+         if (GetClientRect(hwnd, &area))
+-            shadow_left_click(NULL, (short)LOWORD(lp), (short)HIWORD(lp),
+-                               area.right - area.left, area.bottom - area.top);
++            shadow_left_drag(NULL, 1, (float)(short)LOWORD(lp), (float)(short)HIWORD(lp),
++                             area.right - area.left, area.bottom - area.top);
++    } else if (msg == WM_LBUTTONUP) {
++        shadow_left_drag(NULL, 0, 0, 0, 0, 0);
+     }
+     if (shadow_mouse_button(hwnd, msg, wp))
+         return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP ? TRUE : 0;
+@@ -588,6 +659,7 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+          * -- one on the title bar is someone moving the window. */
+         if (LOWORD(wp) == WA_INACTIVE) {
+             shadow_left_click(NULL, 0, 0, 0, 0);
++            shadow_left_drag(NULL, 0, 0, 0, 0, 0);
+             shadow_mouse_capture(hwnd, 0);
+         } else if (LOWORD(wp) == WA_ACTIVE && !HIWORD(wp))   /* not minimised */
+             shadow_mouse_capture(hwnd, 1);
+@@ -596,6 +668,7 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+     case WM_CAPTURECHANGED:
+         /* Something else took the mouse (a system dialog, the window menu):
+          * nothing still counts as held. */
++        shadow_left_drag(NULL, 0, 0, 0, 0, 0);
+         if (g_mouse_down) {
+             g_mouse_down = 0;
+             recomp_mouse_release();
+@@ -603,6 +676,7 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+         break;
+     case WM_SIZE:
+         shadow_left_click(NULL, 0, 0, 0, 0);
++        shadow_left_drag(NULL, 0, 0, 0, 0, 0);
+         /* fall through */
+     case WM_MOVE:
+         if (g_mouse_captured)
+@@ -937,6 +1011,7 @@ static HWND shadow_window(UINT width, UINT height)
+     cb.on_mouse_motion = shadow_host_mouse_motion;
+     cb.on_mouse_button = shadow_host_mouse_button;
+     cb.on_left_click = shadow_left_click;
++    cb.on_left_drag = shadow_left_drag;
+     /* The title's own name, out of its XBE certificate (UTF-8). */
+     g_shadow_host = host_window_open((int)width, (int)height, xbox_XbeTitleName(), &cb);
+     if (!g_shadow_host) {
+diff --git a/src/host/host.h b/src/host/host.h
+index 86ee7ec..1bdcf14 100644
+--- a/src/host/host.h
++++ b/src/host/host.h
+@@ -80,6 +80,8 @@ typedef struct {
+     /* A focused left click with a free cursor, in drawable pixels. A zero
+      * size cancels pending input on loss of focus or a drawable resize. */
+     void (*on_left_click)(void *user, float x, float y, int width, int height);
++    /* Live left-button press/drag/release state for free-cursor sliders. */
++    void (*on_left_drag)(void *user, int down, float x, float y, int width, int height);
+     void *user;
+ } host_window_callbacks;
+ 
+diff --git a/src/host/host_sdl.c b/src/host/host_sdl.c
+index 4e5afef..4962d3f 100644
+--- a/src/host/host_sdl.c
++++ b/src/host/host_sdl.c
+@@ -727,6 +727,8 @@ static void dispatch_event(const SDL_Event *e)
+             SDL_SetAtomicInt(&w->focus, 0);
+             if (w->cb.on_left_click)
+                 w->cb.on_left_click(w->cb.user, 0, 0, 0, 0);
++            if (w->cb.on_left_drag)
++                w->cb.on_left_drag(w->cb.user, 0, 0, 0, 0, 0);
+             /* Their releases go to whatever has the focus now. */
+             if (w->cb.on_mouse_button) {
+                 int b;
+@@ -740,20 +742,39 @@ static void dispatch_event(const SDL_Event *e)
+         /* Only the held pointer's: a free one crossing the window is
+          * someone on their way to another. */
+         if (e->motion.windowID == w->id && w->cb.on_mouse_motion &&
+-            SDL_GetWindowRelativeMouseMode(w->sdl))
++            SDL_GetWindowRelativeMouseMode(w->sdl)) {
+             w->cb.on_mouse_motion(w->cb.user, e->motion.xrel, e->motion.yrel);
++        } else if (e->motion.windowID == w->id && w->cb.on_left_drag &&
++                   (e->motion.state & SDL_BUTTON_LMASK) &&
++                   SDL_GetAtomicInt(&w->focus) && !SDL_GetWindowRelativeMouseMode(w->sdl)) {
++            int w_points, h_points, w_pixels, h_pixels;
++
++            if (SDL_GetWindowSize(w->sdl, &w_points, &h_points) && w_points > 0 && h_points > 0 &&
++                SDL_GetWindowSizeInPixels(w->sdl, &w_pixels, &h_pixels))
++                w->cb.on_left_drag(w->cb.user, 1, e->motion.x * w_pixels / w_points,
++                                   e->motion.y * h_pixels / h_points, w_pixels, h_pixels);
++        }
+         break;
+     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+     case SDL_EVENT_MOUSE_BUTTON_UP:
+         if (e->button.windowID == w->id) {
+-            if (e->button.down && e->button.button == SDL_BUTTON_LEFT && w->cb.on_left_click &&
+-                SDL_GetAtomicInt(&w->focus) && !SDL_GetWindowRelativeMouseMode(w->sdl)) {
+-                int w_points, h_points, w_pixels, h_pixels;
+-
+-                if (SDL_GetWindowSize(w->sdl, &w_points, &h_points) && w_points > 0 && h_points > 0 &&
+-                    SDL_GetWindowSizeInPixels(w->sdl, &w_pixels, &h_pixels))
+-                    w->cb.on_left_click(w->cb.user, e->button.x * w_pixels / w_points,
+-                                        e->button.y * h_pixels / h_points, w_pixels, h_pixels);
++            if (e->button.button == SDL_BUTTON_LEFT) {
++                if (e->button.down && SDL_GetAtomicInt(&w->focus) &&
++                    !SDL_GetWindowRelativeMouseMode(w->sdl)) {
++                    int w_points, h_points, w_pixels, h_pixels;
++
++                    if (SDL_GetWindowSize(w->sdl, &w_points, &h_points) && w_points > 0 && h_points > 0 &&
++                        SDL_GetWindowSizeInPixels(w->sdl, &w_pixels, &h_pixels)) {
++                        float px = e->button.x * w_pixels / w_points;
++                        float py = e->button.y * h_pixels / h_points;
++                        if (w->cb.on_left_click)
++                            w->cb.on_left_click(w->cb.user, px, py, w_pixels, h_pixels);
++                        if (w->cb.on_left_drag)
++                            w->cb.on_left_drag(w->cb.user, 1, px, py, w_pixels, h_pixels);
++                    }
++                } else if (!e->button.down && w->cb.on_left_drag) {
++                    w->cb.on_left_drag(w->cb.user, 0, 0, 0, 0, 0);
++                }
+             }
+             if (w->cb.on_mouse_button)
+                 w->cb.on_mouse_button(w->cb.user, e->button.button, e->button.down ? 1 : 0);
+@@ -777,6 +798,8 @@ static void dispatch_event(const SDL_Event *e)
+         if (e->window.windowID == w->id) {
+             if (w->cb.on_left_click)
+                 w->cb.on_left_click(w->cb.user, 0, 0, 0, 0);
++            if (w->cb.on_left_drag)
++                w->cb.on_left_drag(w->cb.user, 0, 0, 0, 0, 0);
+             if (w->cb.on_resize && e->window.data1 > 0 && e->window.data2 > 0)
+                 w->cb.on_resize(w->cb.user, e->window.data1, e->window.data2);
+         }

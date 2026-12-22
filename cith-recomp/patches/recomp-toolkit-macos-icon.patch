@@ -1,0 +1,56 @@
+diff --git a/scripts/make_macos_app.py b/scripts/make_macos_app.py
+--- a/scripts/make_macos_app.py
++++ b/scripts/make_macos_app.py
+@@ -17,4 +17,7 @@
+ run-title.sh), never from a build step: see docs/GETTING_STARTED.md.
+ --dry-run prints every step and changes nothing.
++
++The optional title artwork cathut.png next to the executable is converted to
++Contents/Resources/cith.icns and used as the app and Dock icon.
+ 
+ What goes in <name>.app/Contents:
+@@ -56,5 +59,6 @@
+ import shutil
+ import subprocess
+ import sys
++import tempfile
+ 
+ SYSTEM_PREFIXES = ("/usr/lib/", "/System/")
+@@ -67,4 +71,6 @@
+     "codesign": "/usr/bin/codesign",
+     "cp": "/bin/cp",
++    "sips": "/usr/bin/sips",
++    "iconutil": "/usr/bin/iconutil",
+ }
+ DRY = False
+@@ -146,4 +152,20 @@
+     step(f"copy {src} -> {dst}", do)
+ 
+ 
++def write_app_icon(src, dst):
++    def convert():
++        with tempfile.TemporaryDirectory() as tmp:
++            iconset = pathlib.Path(tmp) / "cith.iconset"
++            iconset.mkdir()
++            for size in (16, 32, 128, 256, 512):
++                for scale in (1, 2):
++                    pixels = str(size * scale)
++                    suffix = "@2x" if scale == 2 else ""
++                    png = iconset / f"icon_{size}x{size}{suffix}.png"
++                    run("sips", "--resampleHeightWidth", pixels, pixels,
++                        str(src), "--out", str(png))
++            run("iconutil", "-c", "icns", "-o", str(dst), str(iconset))
++    step(f"make app icon {dst} from {src}", convert)
++
++
+ def bundle_dependencies(source, binary, frameworks, done):
+@@ -266,4 +288,9 @@
+         "NSSupportsAutomaticGraphicsSwitching": True,
+     }
++    icon = exe.with_name("cathut.png")
++    if icon.is_file():
++        name_in_resources = "cith.icns"
++        write_app_icon(icon, resources / name_in_resources)
++        info["CFBundleIconFile"] = name_in_resources
+ 
+     def write_plist():

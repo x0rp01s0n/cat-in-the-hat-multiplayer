@@ -1,0 +1,400 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c6ce64b..f3af94d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -218,6 +218,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+     add_subdirectory(tests/mmio_decode)         # x86-64 decoder; skips on other CPUs
+     add_subdirectory(tests/kernel_file_rename)  # FileRenameInformation, either file backend
+     add_subdirectory(tests/kernel_file_relative) # delete and query relative to a folder handle
++    add_subdirectory(tests/kernel_cache_format) # raw FATX format resets only the title cache
+     add_subdirectory(tests/kernel_handle_dup)   # NtDuplicateObject's token, either file backend
+     add_subdirectory(tests/kernel_tz_setting)   # the EEPROM time zone is the host's
+     add_subdirectory(tests/audio_dsp)           # portable: speaker fold-down, I3DL2 reverb
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index b1ac1a0..72fc442 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -5,6 +5,7 @@ cmake_minimum_required(VERSION 3.20)
+ # Memory layout, file I/O, threading, synchronization, crypto, HAL.
+ 
+ set(KERNEL_SOURCES
++    cache_format.cpp
+     kernel_path.c
+     kernel_pool.c
+     kernel_rtl.c
+@@ -42,6 +43,7 @@ set(KERNEL_SOURCES
+ )
+ 
+ add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
++target_compile_features(xbox_kernel PRIVATE cxx_std_17)
+ 
+ # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via
+ # CMAKE_SOURCE_DIR, which is the consuming project's root under add_subdirectory().
+diff --git a/src/kernel/cache_format.cpp b/src/kernel/cache_format.cpp
+new file mode 100644
+index 0000000..bc2ed56
+--- /dev/null
++++ b/src/kernel/cache_format.cpp
+@@ -0,0 +1,43 @@
++#include "kernel.h"
++
++#include <cstdio>
++#include <filesystem>
++
++static bool redirected_cache_root(const std::filesystem::path& path)
++{
++#if defined(_WIN32)
++    auto attributes = GetFileAttributesW(path.c_str());
++    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
++#else
++    std::error_code ec;
++    return std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec));
++#endif
++}
++
++extern "C" int xbox_reset_title_cache(uint32_t id)
++{
++    if (!id)
++        return 1;
++
++    char save[MAX_PATH * 4];
++    if (!xbox_path_save_dir_utf8(save, sizeof save))
++        return 0;
++    char title[9];
++    std::snprintf(title, sizeof title, "%08X", static_cast<unsigned>(id));
++    auto root = std::filesystem::u8path(save) / "Cache";
++    // A linked parent directory would redirect the recursive erase.
++    if (redirected_cache_root(root)) {
++        std::fprintf(stderr, "  [PATH] cannot format title %s cache: Cache is redirected\n", title);
++        return 0;
++    }
++    auto cache = root / title;
++
++    std::error_code ec;
++    std::filesystem::remove_all(cache, ec);
++    if (!ec)
++        std::filesystem::create_directories(cache, ec);
++    if (ec)
++        std::fprintf(stderr, "  [PATH] cannot format title %s cache: %s\n", title,
++                     ec.message().c_str());
++    return !ec;
++}
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+index 4bfef19..765e886 100644
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -588,6 +588,9 @@ typedef char  xbox_host_char;
+ const wchar_t *xbox_LastHostPath(void);
+ 
+ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size);
++int xbox_path_is_raw_cache_partition(const char *xbox_path);
++unsigned xbox_fatx_superblock_spc(const unsigned char head[12]);
++int xbox_reset_title_cache(uint32_t title_id);
+ 
+ #if !defined(_WIN32)
+ /* Give each component of host_path from byte `from` on that does not exist as
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 24f6fcd..7c99fba 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -3902,6 +3902,7 @@ static unsigned char s_handle_async[BRIDGE_HANDLE_MAX];
+ /* Whether it was opened with FILE_NO_INTERMEDIATE_BUFFERING. See
+  * bridge_NtWriteFile: the host file is buffered, the Xbox one was not. */
+ static unsigned char s_handle_nobuf[BRIDGE_HANDLE_MAX];
++static unsigned char s_handle_raw_cache[BRIDGE_HANDLE_MAX];
+ 
+ /* What kind of object each token refers to.
+  *
+@@ -4073,6 +4074,7 @@ static HANDLE bridge_take_handle(uint32_t token)
+             s_handle_table[i] = NULL;
+             s_handle_async[i] = 0;
+             s_handle_nobuf[i] = 0;
++            s_handle_raw_cache[i] = 0;
+             handle_unlock();
+             return h;
+         }
+@@ -4188,7 +4190,13 @@ static NTSTATUS bridge_create_file_impl(
+                            file_attrs, share, disposition, options);
+ 
+     if (NT_SUCCESS(st)) {
+-        bridge_write_handle(handle_va, h);
++        if (handle_va) {
++            uint32_t token = bridge_handle_token(h);
++            if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG)
++                s_handle_raw_cache[token & BRIDGE_HANDLE_MASK] =
++                    !oa.RootDirectory && xbox_path_is_raw_cache_partition(name.Buffer);
++            BRIDGE_MEM32(handle_va) = token;
++        }
+         bridge_write_iostatus(iostatus_va, ios.Status, (uint32_t)ios.Information);
+     } else {
+         bridge_write_iostatus(iostatus_va, st, 0);
+@@ -4993,7 +5001,8 @@ static void bridge_DbgPrint(void)
+ 
+ static void bridge_NtWriteFile(void)
+ {
+-    HANDLE   handle    = bridge_resolve_handle(STACK_ARG(0));
++    uint32_t token     = STACK_ARG(0);
++    HANDLE   handle    = bridge_resolve_handle(token);
+     uint32_t iostatus  = STACK_ARG(4);
+     uint32_t buffer_va = STACK_ARG(5);
+     uint32_t length    = STACK_ARG(6);
+@@ -5036,6 +5045,20 @@ static void bridge_NtWriteFile(void)
+         eof.EndOfFile = eof_before;
+         SetFileInformationByHandle(handle, FileEndOfFileInfo, &eof, sizeof eof);
+     }
++    /* Formatting the raw FATX volume must also reset the directory backing
++     * file access to that cache. Ordinary files and the T:/U: volumes keep
++     * their contents. */
++    if (g_eax == 0 && poff && off.QuadPart == 0 && ios.Information >= 12 &&
++        (token & 0xFF000000u) == BRIDGE_HANDLE_TAG &&
++        (token & BRIDGE_HANDLE_MASK) < BRIDGE_HANDLE_MAX &&
++        s_handle_raw_cache[token & BRIDGE_HANDLE_MASK] &&
++        xbox_fatx_superblock_spc(XBOX_TO_NATIVE(buffer_va))) {
++        if (!xbox_reset_title_cache(recomp_config_title_id())) {
++            ios.Status = STATUS_UNSUCCESSFUL;
++            ios.Information = 0;
++            g_eax = (uint32_t)ios.Status;
++        }
++    }
+     {
+         /* The [READ] line's counterpart, first few only: where a write took
+          * its bytes from, how many, the first word, and what came back. */
+@@ -7222,6 +7245,7 @@ static void bridge_NtDuplicateObject(void)
+                          s > 0 && s < BRIDGE_HANDLE_MAX;
+             s_handle_async[d] = tagged ? s_handle_async[s] : 0;
+             s_handle_nobuf[d] = tagged ? s_handle_nobuf[s] : 0;
++            s_handle_raw_cache[d] = tagged ? s_handle_raw_cache[s] : 0;
+             s_handle_kind[d]  = tagged ? s_handle_kind[s] : BRIDGE_OBJ_UNKNOWN;
+             s_handle_dispatcher[d] = 0;
+         }
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+index 8551fa9..f696bee 100644
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -116,7 +116,7 @@ static void ensure_e_root_folder(const char *xbox_path, ULONG disposition)
+ /* A FATX superblock's sectors per cluster, when `head` (the volume's first 12
+  * bytes) is one: magic "FATX", volume id, sectors per cluster. 0 otherwise, or
+  * for a value no FATX volume has (not a power of two, or above 128 KB). */
+-static unsigned fatx_superblock_spc(const unsigned char head[12])
++unsigned xbox_fatx_superblock_spc(const unsigned char head[12])
+ {
+     unsigned spc;
+ 
+@@ -146,7 +146,7 @@ static int device_image_is_fatx(const WCHAR *path)
+     if (h == INVALID_HANDLE_VALUE)
+         return 0;
+     if (ReadFile(h, head, sizeof head, &got, NULL) && got == sizeof head)
+-        ok = fatx_superblock_spc(head) != 0;
++        ok = xbox_fatx_superblock_spc(head) != 0;
+     CloseHandle(h);
+     return ok;
+ }
+@@ -160,7 +160,7 @@ static int device_image_is_fatx(const char *path)
+     if (fd < 0)
+         return 0;
+     if (pread(fd, head, sizeof head, 0) == (ssize_t)sizeof head)
+-        ok = fatx_superblock_spc(head) != 0;
++        ok = xbox_fatx_superblock_spc(head) != 0;
+     close(fd);
+     return ok;
+ }
+@@ -1763,7 +1763,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
+             info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
+             if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                     pread(fd, head, sizeof head, 0) == (ssize_t)sizeof head)
+-                spc = fatx_superblock_spc(head);
++                spc = xbox_fatx_superblock_spc(head);
+             if (spc) {
+                 /* A partition image the title formatted itself. */
+                 ULONGLONG cs = (ULONGLONG)XBOX_BYTES_PER_SECTOR * spc;
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+index 8d0ea9f..7b62a32 100644
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -478,6 +478,12 @@ static int xbox_partition_device_index(const char *xbox_path)
+     return *rest == '\0' ? digit - '0' : -1;
+ }
+ 
++int xbox_path_is_raw_cache_partition(const char *xbox_path)
++{
++    int p = xbox_path ? xbox_partition_device_index(xbox_path) : -1;
++    return p >= 3 && p <= 5;
++}
++
+ /* "\Device\Harddisk0\PartitionN\" for a partition with a filesystem
+  * (1-5), the trailing separator included: on a console that is the root
+  * directory of the volume, as "\??\E:\" is. Opening it still reaches the
+diff --git a/tests/kernel_cache_format/CMakeLists.txt b/tests/kernel_cache_format/CMakeLists.txt
+new file mode 100644
+index 0000000..56ee3ce
+--- /dev/null
++++ b/tests/kernel_cache_format/CMakeLists.txt
+@@ -0,0 +1,4 @@
++add_executable(kernel_cache_format_test test_main.c)
++target_link_libraries(kernel_cache_format_test PRIVATE xboxrecomp)
++add_test(NAME kernel_cache_format COMMAND ${CMAKE_COMMAND}
++    -DEXE=$<TARGET_FILE:kernel_cache_format_test> -P ${CMAKE_CURRENT_SOURCE_DIR}/run.cmake)
+diff --git a/tests/kernel_cache_format/run.cmake b/tests/kernel_cache_format/run.cmake
+new file mode 100644
+index 0000000..4b44d2d
+--- /dev/null
++++ b/tests/kernel_cache_format/run.cmake
+@@ -0,0 +1,10 @@
++string(RANDOM LENGTH 12 suffix)
++set(scratch "${CMAKE_CURRENT_BINARY_DIR}/cache-format-${suffix}")
++file(MAKE_DIRECTORY "${scratch}/drive-e/UDATA")
++execute_process(COMMAND "${CMAKE_COMMAND}" -E env
++    "RECOMP_USER_DIR=${scratch}" "RECOMP_HDD_DIR=${scratch}/drive-e"
++    "${EXE}" "${scratch}" RESULT_VARIABLE result)
++file(REMOVE_RECURSE "${scratch}")
++if(NOT result STREQUAL "0")
++    message(FATAL_ERROR "cache-format test failed: ${result}")
++endif()
+diff --git a/tests/kernel_cache_format/test_main.c b/tests/kernel_cache_format/test_main.c
+new file mode 100644
+index 0000000..9622d5d
+--- /dev/null
++++ b/tests/kernel_cache_format/test_main.c
+@@ -0,0 +1,142 @@
++#define xbox_guest_range_mapped fixture_range_mapped
++#include "kernel_bridge.c"
++#undef xbox_guest_range_mapped
++
++#if !defined(_WIN32)
++#include <unistd.h>
++#endif
++
++recomp_func_t recomp_lookup(uint32_t va) { (void)va; return NULL; }
++recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
++
++static uint8_t guest[0x10000];
++enum { Stack = 0x8000, Out = 0x9000, Status = 0x9010, Attr = 0x9020,
++       String = 0x9030, Path = 0x9040, Offset = 0x9200, Data = 0xA000 };
++
++int fixture_range_mapped(uint32_t va, uint32_t bytes)
++{
++    return va >= 0x1000 && (uint64_t)va + bytes <= sizeof guest;
++}
++
++static uint32_t guest_open(const char *path, uint32_t disposition)
++{
++    size_t n = strlen(path);
++    uint32_t args[] = {Out, XBOX_GENERIC_READ | XBOX_GENERIC_WRITE | XBOX_SYNCHRONIZE,
++                       Attr, Status, 0, 0, 3, disposition,
++                       XBOX_FILE_NON_DIRECTORY_FILE | XBOX_FILE_SYNCHRONOUS_IO_NONALERT};
++    BRIDGE_MEM32(Out) = 0;
++    BRIDGE_MEM32(Attr + 4) = String;
++    BRIDGE_MEM16(String) = (uint16_t)n;
++    BRIDGE_MEM16(String + 2) = (uint16_t)(n + 1);
++    BRIDGE_MEM32(String + 4) = Path;
++    memcpy(guest + Path, path, n + 1);
++    memcpy(guest + Stack, args, sizeof args);
++    g_esp = Stack;
++    bridge_NtCreateFile();
++    return g_eax ? 0 : BRIDGE_MEM32(Out);
++}
++
++static void guest_close(uint32_t token)
++{
++    BRIDGE_MEM32(Stack) = token;
++    bridge_NtClose();
++}
++
++static int format_write(uint32_t token, uint32_t offset, uint32_t sectors_per_cluster)
++{
++    uint32_t args[] = {token, 0, 0, 0, Status, Data, 4096, Offset};
++    BRIDGE_MEM32(Offset) = offset;
++    memcpy(guest + Data, "FATX", 4);
++    BRIDGE_MEM32(Data + 8) = sectors_per_cluster;
++    memcpy(guest + Stack, args, sizeof args);
++    bridge_NtWriteFile();
++    return !g_eax && BRIDGE_MEM32(Status + 4) == 4096;
++}
++
++static int can_open(const char *path, uint32_t disposition)
++{
++    uint32_t token = guest_open(path, disposition);
++    if (!token)
++        return 0;
++    guest_close(token);
++    return 1;
++}
++
++static int title_data(const char *path, uint32_t value, int create)
++{
++    uint32_t token = guest_open(path, create ? XBOX_FILE_CREATE : XBOX_FILE_OPEN);
++    uint32_t args[] = {token, 0, 0, 0, Status, Data, 4, Offset};
++    int ok;
++    if (!token)
++        return 0;
++    BRIDGE_MEM32(Offset) = 0;
++    BRIDGE_MEM32(Data) = create ? value : 0;
++    memcpy(guest + Stack, args, sizeof args);
++    if (create)
++        bridge_NtWriteFile();
++    else
++        bridge_NtReadFile();
++    ok = !g_eax && BRIDGE_MEM32(Status + 4) == 4 && BRIDGE_MEM32(Data) == value;
++    guest_close(token);
++    return ok;
++}
++
++#define CHECK(condition) do { if (!(condition)) { \
++    fprintf(stderr, "cache-format line %d: %s\n", __LINE__, #condition); return 1; \
++} } while (0)
++
++int main(int argc, char **argv)
++{
++    const uint32_t test_title = 0x56550028u, other_title = 0x56550029u;
++    const char *part = "\\Device\\Harddisk0\\Partition5";
++    const char *bank = "Z:\\Hub.xwb";
++    const char *td = "T:\\config.bin", *ud = "U:\\save.bin";
++    const char *ed = "\\Device\\Harddisk0\\Partition1\\UDATA\\game.dat";
++    uint32_t raw, regular;
++
++    CHECK(argc == 2);
++    g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)guest;
++    recomp_config_set_title(test_title);
++    xbox_path_init(argv[1], argv[1]);
++    CHECK(can_open(bank, XBOX_FILE_CREATE));
++    CHECK(title_data(td, 0x11223344, 1));
++    CHECK(title_data(ud, 0x55667788, 1));
++    CHECK(title_data(ed, 0x99aabbcc, 1));
++    recomp_config_set_title(other_title);
++    CHECK(can_open(bank, XBOX_FILE_CREATE));
++    recomp_config_set_title(test_title);
++
++    regular = guest_open(bank, XBOX_FILE_OPEN);
++    CHECK(regular && format_write(regular, 0, 32));
++    guest_close(regular);
++    CHECK(!can_open(bank, XBOX_FILE_CREATE));
++    raw = guest_open(part, XBOX_FILE_OPEN);
++    CHECK(raw && format_write(raw, 4096, 32));
++    CHECK(!can_open(bank, XBOX_FILE_CREATE));
++    CHECK(format_write(raw, 0, 0));
++    CHECK(!can_open(bank, XBOX_FILE_CREATE));
++    CHECK(format_write(raw, 0, 32));
++    CHECK(can_open(bank, XBOX_FILE_CREATE));
++    CHECK(format_write(raw, 0, 32));
++    CHECK(can_open(bank, XBOX_FILE_CREATE));
++    guest_close(raw);
++    CHECK(title_data(td, 0x11223344, 0));
++    CHECK(title_data(ud, 0x55667788, 0));
++    CHECK(title_data(ed, 0x99aabbcc, 0));
++    recomp_config_set_title(other_title);
++    CHECK(can_open(bank, XBOX_FILE_OPEN));
++#if !defined(_WIN32)
++    {
++        char cache[MAX_PATH], redirected[MAX_PATH];
++        snprintf(cache, sizeof cache, "%s/Cache", argv[1]);
++        snprintf(redirected, sizeof redirected, "%s/redirected", argv[1]);
++        CHECK(rename(cache, redirected) == 0);
++        CHECK(symlink(redirected, cache) == 0);
++        raw = guest_open(part, XBOX_FILE_OPEN);
++        CHECK(raw && !format_write(raw, 0, 32));
++        guest_close(raw);
++        CHECK(can_open(bank, XBOX_FILE_OPEN));
++    }
++#endif
++    return 0;
++}

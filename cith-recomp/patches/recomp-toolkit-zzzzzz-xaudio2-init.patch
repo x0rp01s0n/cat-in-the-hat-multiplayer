@@ -1,0 +1,33 @@
+diff --git a/src/hle/audio_output_xaudio2.cpp b/src/hle/audio_output_xaudio2.cpp
+index 0000000..1111111 100644
+--- a/src/hle/audio_output_xaudio2.cpp
++++ b/src/hle/audio_output_xaudio2.cpp
+@@ -479,12 +479,12 @@ extern "C" void recomp_audio_output_initialize(void)
+         std::fprintf(stderr, "[audio-output] muted RECOMP_AUDIO_GAIN=0\n");
+         return;
+     }
+     HRESULT error = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+-    if (FAILED(error)) {
++    if (FAILED(error) && error != RPC_E_CHANGED_MODE) {
+         disableOutput("CoInitializeEx", error);
+         return;
+     }
+-    com_initialized = true;
++    com_initialized = SUCCEEDED(error);
+     error = XAudio2Create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR);
+     if (FAILED(error)) {
+         disableOutput("XAudio2Create", error);
+@@ -506,7 +506,13 @@ extern "C" void recomp_audio_output_initialize(void)
+         master->GetVoiceDetails(&details);
+         master_channels = details.InputChannels;
+         if (master_channels > XAUDIO2_MAX_AUDIO_CHANNELS) master_channels = 0;
+         if (FAILED(master->GetChannelMask(&master_mask))) master_mask = 0;
++        if (master_mask == 0 && master_channels >= 2) {
++            master_mask = (master_channels >= 6)
++                ? (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
++                   SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT)
++                : (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
++        }
+         std::fprintf(stderr, "[audio-output] device: %u channel(s), speaker mask 0x%lx\n",
+                      master_channels, static_cast<unsigned long>(master_mask));
+     }

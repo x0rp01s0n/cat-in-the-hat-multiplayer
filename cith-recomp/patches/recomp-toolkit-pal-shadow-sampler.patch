@@ -1,0 +1,53 @@
+diff --git a/src/d3d/d3d8_combiners.c b/src/d3d/d3d8_combiners.c
+index 3bdd4fa..28c1fae 100644
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -661,5 +661,5 @@ static const char *output_map_suffix(NV2AOutputMapping map)
+  * whatever the stage's mode.
+- * Projected, then four neighbouring texels compared and the results
+- * filtered bilinearly: the hardware's soft edge. Load, so the comparison
+- * sees stored depth, not a blend of it.
++ * Point-filtered maps use the bound sampler, including its border color.
++ * The existing linear path compares four neighbouring texels before
++ * filtering the results.
+  *
+@@ -689,7 +689,14 @@ static int emit_shadow_compare(char *buf, int bufsize, int *poff, int i)
+     EMIT("        int2 c0 = (int2)floor(p), hi = (int2)sz - 1;\n");
+-    EMIT("        float s00 = shadow_test(tex%d.Load(int3(clamp(c0, 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s10 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 0), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s01 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(0, 1), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s11 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 1), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("        float s = lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);\n");
++    EMIT("        float depth, s;\n");
++    EMIT("        if (shadow_func.w & %uu) {\n", 1u << i);
++    EMIT("            depth = tex%d.SampleLevel(samp%d, uv, 0).r;\n", i, i);
++    EMIT("            s = shadow_test(depth * m, ref);\n");
++    EMIT("        } else {\n");
++    EMIT("            depth = tex%d.Load(int3(clamp(c0, 0, hi), 0)).r;\n", i);
++    EMIT("            float s00 = shadow_test(depth * m, ref);\n");
++    EMIT("            float s10 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 0), 0, hi), 0)).r * m, ref);\n", i);
++    EMIT("            float s01 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(0, 1), 0, hi), 0)).r * m, ref);\n", i);
++    EMIT("            float s11 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 1), 0, hi), 0)).r * m, ref);\n", i);
++    EMIT("            s = lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);\n");
++    EMIT("        }\n");
+     /* RECOMP_D3D8_SHADOW_VIEW: the draw shows one of these instead
+@@ -699,3 +706,3 @@ static int emit_shadow_compare(char *buf, int bufsize, int *poff, int i)
+      * reads black). */
+-    EMIT("        if (shadow_func.z == 1) shadow_dbg = tex%d.Load(int3(clamp(c0, 0, hi), 0)).r;\n", i);
++    EMIT("        if (shadow_func.z == 1) shadow_dbg = depth;\n");
+     EMIT("        if (shadow_func.z == 2) shadow_dbg = saturate(ref / m);\n");
+@@ -1710,2 +1717,3 @@ BOOL d3d8_combiners_prepare_draw(void)
+             cb->shadow_pad[0] = (UINT)view;     /* shadow_func.z in the HLSL */
++            cb->shadow_pad[1] = 0;             /* shadow_func.w: point stage bits */
+             /* Say once what the first shadow-map draw compares with. */
+@@ -1713,3 +1721,9 @@ BOOL d3d8_combiners_prepare_draw(void)
+                 static int said;
+-                if (g_combiner_state.shadow[i] && !said) {
++                if (!g_combiner_state.shadow[i])
++                    continue;
++                const DWORD *tss = d3d8_GetTSS(i);
++                if (tss[D3DTSS_MINFILTER] == D3DTEXF_POINT &&
++                    tss[D3DTSS_MAGFILTER] == D3DTEXF_POINT)
++                    cb->shadow_pad[1] |= 1u << i;
++                if (!said) {
+                     said = 1;

@@ -1,0 +1,20 @@
+diff --git a/src/d3d/d3d8_shaders.c b/src/d3d/d3d8_shaders.c
+index 0000000..1111111 100644
+--- a/src/d3d/d3d8_shaders.c
++++ b/src/d3d/d3d8_shaders.c
+@@ -564,9 +564,15 @@ static void build_ps_source(UINT sig, char *buf, size_t bufsize)
+     off += snprintf(buf + off, bufsize - off, "%s", g_ps_tail);
+     if (sig & FF_PS_SIG_ALPHA_TEST)
+         off += snprintf(buf + off, bufsize - off, "%s", g_ps_alpha_test);
+     off += snprintf(buf + off, bufsize - off, "%s", g_ps_end);
+ }
+ 
++void d3d8_ffp_build_sources(uint32_t ps_sig, const char **vs_out, char *ps_buf, size_t ps_cap)
++{
++    if (vs_out) *vs_out = g_vs_source;
++    if (ps_buf && ps_cap) build_ps_source((UINT)ps_sig, ps_buf, ps_cap);
++}
++
+ /* ================================================================
+  * Compiled shader objects
+  * ================================================================ */

@@ -1,0 +1,25 @@
+diff --git a/src/d3d/d3d8_shaders.c b/src/d3d/d3d8_shaders.c
+--- a/src/d3d/d3d8_shaders.c
++++ b/src/d3d/d3d8_shaders.c
+@@ -1388,6 +1388,12 @@
+             pc->stage_alpha[stage][0] = tss[D3DTSS_ALPHAARG1];
+             pc->stage_alpha[stage][1] = tss[D3DTSS_ALPHAARG2];
+             pc->stage_alpha[stage][2] = tss[D3DTSS_RESULTARG] == D3DTA_TEMP ? 1u : 0u;
++            /* Fixed-function stage 0 MODULATE2X with no texture scales the
++             * diffuse color and alpha by the default white texture. Cat PAL
++             * draws both its pre-transformed loading quad and its world-space
++             * Plant rain lines this way. */
++            int scale_overlay = stage == 0 && colorop == D3DTOP_MODULATE2X &&
++                                !g_draw_is_program;
+             /* A stage with no texture that reads D3DTA_TEXTURE does not take
+              * part. The host device binds white there (so register combiners
+              * read what they always did), and as a fixed-function argument
+@@ -1397,7 +1401,7 @@
+              * where on the console it plays. Disabling the stage, as D3D's
+              * DISABLE does, leaves stage 0's result. Inferred from that
+              * title's picture, not measured on hardware. */
+-            if (!tex && (ff_op_reads_texture(colorop, tss[D3DTSS_COLORARG1],
++            if (!tex && !scale_overlay && (ff_op_reads_texture(colorop, tss[D3DTSS_COLORARG1],
+                                              tss[D3DTSS_COLORARG2]) ||
+                          ff_op_reads_texture(pc->stage_color[stage][3],
+                                              tss[D3DTSS_ALPHAARG1],

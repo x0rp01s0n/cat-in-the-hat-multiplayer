@@ -1,0 +1,108 @@
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -712,10 +712,11 @@
+ 
+ /* The four texture registers from the title's own texture modes, in stage
+  * order (a dependent stage reads an earlier one). Each mode as xemu's
+- * psh.c has it, with these differences: BUMPENVMAP and BUMPENVMAP_LUM look
+- * up their own coordinates without the bump offset (the bump-environment
+- * matrix is a texture stage state not forwarded yet), CLIPPLANE kills
+- * nothing (PSCOMPAREMODE is not forwarded), DOT_ZW does not replace depth.
++ * psh.c has it, with these differences: BUMPENVMAP handles the 2D unsigned
++ * B8G8R8A8 source used by Cat PAL, converting the signed offsets after
++ * filtering. Other bump formats and BUMPENVMAP_LUM still take the plain
++ * lookup path. CLIPPLANE kills nothing (PSCOMPAREMODE is not forwarded),
++ * and DOT_ZW does not replace depth.
+  * A mode at a stage the hardware does not allow it at reads zero. */
+ static int emit_xbox_textures(const NV2ACombinerState *state, char *buf,
+                               int bufsize, int *poff)
+@@ -742,11 +743,23 @@
+             EMIT("    r_t%d = float4(0, 0, 0, 1);\n", i);
+             break;
+         case XTM_PROJECT2D:
+-        case XTM_BUMPENVMAP:
+         case XTM_BUMPENVMAP_LUM:
+             EMIT("    r_t%d = tex%d.Sample(samp%d, input.tc%d.xy / qdiv(input.tc%d.w)"
+                  " * tex_scale[%d].xy);\n", i, i, i, i, i, i);
+             break;
++        case XTM_BUMPENVMAP:
++            if (i == 0)
++                break;
++            EMIT("    if (bump_unsigned_2d[%d]) {\n"
++                 "        float2 bg = r_t%d.bg * 255.0;\n"
++                 "        float2 slope = (bg - step(128.0, bg) * 256.0) / 127.0;\n"
++                 "        float4 m = bump_matrix[%d];\n"
++                 "        float2 delta = float2(dot(m.xz, slope), dot(m.yw, slope));\n"
++                 "        r_t%d = tex%d.Sample(samp%d, (input.tc%d.xy + delta) * tex_scale[%d].xy);\n"
++                 "    } else {\n"
++                 "        r_t%d = tex%d.Sample(samp%d, input.tc%d.xy / qdiv(input.tc%d.w) * tex_scale[%d].xy);\n"
++                 "    }\n", i, in, i, i, i, i, i, i, i, i, i, i, i, i);
++            break;
+         case XTM_PROJECT3D:
+             EMIT("    r_t%d = tex%d.Sample(samp%d, input.tc%d.xyz / qdiv(input.tc%d.w));\n",
+                  i, i, i, i, i);
+@@ -859,6 +872,8 @@
+     EMIT("    uint4  shadow_func;\n");    /* x: D3DCMPFUNC, y: compare reversed */
+     EMIT("    float4 fog_params;\n");     /* start, end, density, D3DFOGMODE */
+     EMIT("    uint4  fog_src;\n");        /* x: NV2A_FOG_SRC_*, y: range fog */
++    EMIT("    float4 bump_matrix[4];\n");
++    EMIT("    uint4 bump_unsigned_2d;\n");
+     EMIT("};\n\n");
+ 
+     /* ---- Input structure ----
+@@ -1672,6 +1687,18 @@
+             D3DFORMAT format = d3d8_base_format(tex);
+             UINT w = 0, h = 0;
+ 
++            cb->bump_unsigned_2d[i] = 0;
++            memset(cb->bump_matrix[i], 0, sizeof cb->bump_matrix[i]);
++            if (i > 0 && g_combiner_state.xmode[i] == XTM_BUMPENVMAP && tex &&
++                tex->lpVtbl->GetType(tex) == D3DRTYPE_TEXTURE) {
++                IDirect3DBaseTexture8 *src = d3d8_GetStageTexture(g_combiner_state.input_tex[i]);
++                if (src && src->lpVtbl->GetType(src) == D3DRTYPE_TEXTURE &&
++                    d3d8_base_format(src) == D3DFMT_B8G8R8A8) {
++                    const DWORD *tss = d3d8_GetTSS(i);
++                    memcpy(cb->bump_matrix[i], &tss[D3DTSS_BUMPENVMAT00], sizeof cb->bump_matrix[i]);
++                    cb->bump_unsigned_2d[i] = 1;
++                }
++            }
+             cb->alpha_only[i] = format == D3DFMT_A8 || format == D3DFMT_LIN_A8;
+             /* Linear textures are addressed in texels on the NV2A; see
+              * NV2APSConstants.tex_scale. */
+--- a/src/d3d/d3d8_combiners.h
++++ b/src/d3d/d3d8_combiners.h
+@@ -341,6 +341,8 @@
+     UINT  fog_src;
+     UINT  fog_range;                        /* range fog: |distance| */
+     UINT  fog_pad[2];
++    float bump_matrix[NV2A_MAX_TEXTURES][4]; /* 00, 01, 10, 11 */
++    UINT bump_unsigned_2d[NV2A_MAX_TEXTURES];
+ } NV2APSConstants;
+ 
+ /* NV2APSConstants.fog_src. The fog unit sits before the combiners, so their
+--- a/src/d3d/d3d8_resources.c
++++ b/src/d3d/d3d8_resources.c
+@@ -466,6 +466,7 @@
+ BOOL d3d8_format_has_conversion(D3DFORMAT fmt)
+ {
+     switch (fmt) {
++    case D3DFMT_B8G8R8A8:
+     case D3DFMT_YUY2:
+     case D3DFMT_UYVY:
+     case D3DFMT_P8:
+@@ -514,6 +515,15 @@
+     UINT x, y;
+ 
+     switch (fmt) {
++    case D3DFMT_B8G8R8A8:
++        /* Xbox byte order A,R,G,B; host B8G8R8A8 is B,G,R,A. */
++        for (size_t i = 0; i < (size_t)width * height; ++i) {
++            dst[i * 4 + 0] = src[i * 4 + 3];
++            dst[i * 4 + 1] = src[i * 4 + 2];
++            dst[i * 4 + 2] = src[i * 4 + 1];
++            dst[i * 4 + 3] = src[i * 4 + 0];
++        }
++        break;
+     case D3DFMT_L8:
+     case D3DFMT_LIN_L8:
+     case D3DFMT_AL8:

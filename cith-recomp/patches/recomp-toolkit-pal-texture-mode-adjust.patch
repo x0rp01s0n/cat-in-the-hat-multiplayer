@@ -1,0 +1,86 @@
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -1542,9 +1542,11 @@
+ 
+ BOOL d3d8_combiners_prepare_draw(void)
+ {
++    static unsigned prev_unbound_project2d;
+     RhiShader *ps;
+     void *mapped;
+     const DWORD *rs;
++    unsigned unbound_project2d = 0;
+     int i;
+ 
+     /* Not using combiner shaders - fall back to fixed-function */
+@@ -1556,9 +1558,27 @@
+ 
+     rs = d3d8_GetRenderStates();
+ 
+-    /* Rebuild combiner state from token + render states if dirty */
+-    if (g_dirty) {
++    /* With texture-mode adjustment enabled, the Xbox D3D runtime changes
++     * PROJECT2D to NONE after SetTexture(NULL). Mode NONE contributes zero
++     * RGB, unlike the host's white placeholder for an unbound sampler. */
++    DWORD modes = rs[D3DRS_PSTEXTUREMODES];
++    if (modes & D3D8_PSTEXTUREMODES_ADJUST) {
++        for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
++            if (((modes >> (5 * i)) & 0x1Fu) == XTM_PROJECT2D &&
++                !d3d8_GetStageTexture(i))
++                unbound_project2d |= 1u << i;
++        }
++    }
++
++    if (g_dirty || unbound_project2d != prev_unbound_project2d) {
+         d3d8_combiners_parse_token(g_ps_token, rs, &g_combiner_state);
++        for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
++            if (unbound_project2d & (1u << i)) {
++                g_combiner_state.xmode[i] = XTM_NONE;
++                g_combiner_state.tex_mode[i] = NV2A_TEXMODE_NONE;
++            }
++        }
++        prev_unbound_project2d = unbound_project2d;
+         g_dirty = FALSE;
+         forget_last_shaders();
+     }
+--- a/src/d3d/d3d8_xbox.h
++++ b/src/d3d/d3d8_xbox.h
+@@ -418,6 +418,7 @@
+ } D3DRENDERSTATETYPE;
+ 
+ #define D3D8_PSTEXTUREMODES_XBOX 0x80000000u
++#define D3D8_PSTEXTUREMODES_ADJUST 0x40000000u /* XDK texture-mode adjustment */
+ 
+ typedef enum D3DTEXTURESTAGESTATETYPE {
+     D3DTSS_COLOROP      = 1,
+--- a/src/hle/hle_d3d8_state.c
++++ b/src/hle/hle_d3d8_state.c
+@@ -579,7 +579,8 @@
+             mode == 0x08u || mode == 0x0Au || mode == 0x12u)
+             unmapped("PS texture mode", mode);
+     }
+-    return D3D8_PSTEXTUREMODES_XBOX | (xbox_modes & 0x000FFFFFu);
++    return D3D8_PSTEXTUREMODES_XBOX |
++           (xbox_modes & (0x000FFFFFu | D3D8_PSTEXTUREMODES_ADJUST));
+ }
+ 
+ /* The pixel shader the title selected, as a D3DPIXELSHADERDEF.
+@@ -603,6 +604,8 @@
+ #define PSDEF_SELF_PTR    0x08
+ #define PSDEF_AT_HANDLE   0x0C
+ #define PSDEF_MODES       0xD8
++#define PSDEF_FLAGS       0xEC
++#define PSDEF_TEXMODE_ADJUST 0x100u
+ 
+ static uint32_t g_ps_def;            /* guest VA of the definition, 0 = none */
+ static uint32_t g_ps_handle;         /* the object it came out of */
+@@ -843,7 +846,9 @@
+         ps_count_draw(0);
+         return;
+     }
+-    modes = ps_state(54);                         /* PSTextureModes      */
++    modes = ps_state(54) & 0x000FFFFFu;            /* PSTextureModes      */
++    if (g_ps_def && (HLE_MEM32(g_ps_def + PSDEF_FLAGS) & PSDEF_TEXMODE_ADJUST))
++        modes |= D3D8_PSTEXTUREMODES_ADJUST;
+     count = ps_state(53);                         /* PSCOMBINERCOUNT     */
+ 
+     /* RECOMP_HLE_D3D8_PS_COMPARE=<n>: at the n-th draw through here, print

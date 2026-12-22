@@ -1,0 +1,360 @@
+diff --git a/src/hle/hle_d3d8_record.c b/src/hle/hle_d3d8_record.c
+index e8c8c6b..fdf47d1 100644
+--- a/src/hle/hle_d3d8_record.c
++++ b/src/hle/hle_d3d8_record.c
+@@ -46,6 +46,7 @@
+ #include "d3d8_capture.h"
+ #include "hle_d3d8_record.h"
+ #include "recomp_config.h"   /* RECOMP_HLE_D3D8_DEFER / defer_draws */
++#include "../kernel/xbox_memory_layout.h"
+ 
+ /* hle_d3d8.c: the shadow device, or NULL. */
+ IDirect3DDevice8 *hle_d3d8_shadow_device(void);
+@@ -757,23 +758,41 @@ typedef struct {
+ 
+ static uint8_t          *g_dq;
+ static size_t            g_dq_len, g_dq_cap;
+-static CRITICAL_SECTION  g_dq_cs;
+-static INIT_ONCE         g_dq_once = INIT_ONCE_STATIC_INIT;
++static CRITICAL_SECTION  g_state_cs;
++static INIT_ONCE         g_state_once = INIT_ONCE_STATIC_INIT;
+ static volatile DWORD    g_dq_runner;    /* thread running the queue, or 0 */
+ static int               g_defer = -1;
+ static unsigned long     g_dq_flushes, g_dq_early, g_dq_ops_run;
+ 
+-static BOOL CALLBACK dq_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
++static BOOL CALLBACK state_lock_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
+ {
+     (void)once; (void)param; (void)ctx;
+-    InitializeCriticalSection(&g_dq_cs);
++    InitializeCriticalSection(&g_state_cs);
+     return TRUE;
+ }
+ 
++void hle_d3d8_state_lock(void)
++{
++    int held;
++
++    InitOnceExecuteOnce(&g_state_once, state_lock_init, NULL, NULL);
++    if (TryEnterCriticalSection(&g_state_cs))
++        return;
++    /* A renderer wait can drop the guest lock while holding this one.
++     * Release it before blocking so the renderer can restore it. */
++    held = xbox_GuestLockDrop();
++    EnterCriticalSection(&g_state_cs);
++    xbox_GuestLockRestore(held);
++}
++
++void hle_d3d8_state_unlock(void)
++{
++    LeaveCriticalSection(&g_state_cs);
++}
++
+ int hle_d3d8_defer_on(void)
+ {
+     if (g_defer < 0) {
+-        InitOnceExecuteOnce(&g_dq_once, dq_init, NULL, NULL);
+         g_defer = recomp_config_bool("RECOMP_HLE_D3D8_DEFER", "defer_draws", 0);
+         if (g_defer) {
+             fprintf(stderr, "[HLE-D3D8] deferred frames: device calls run at the "
+@@ -794,7 +813,7 @@ void hle_d3d8_defer_op(void (*fn)(const void *arg), const void *arg, size_t size
+     size_t need = sizeof(defer_header) + DEFER_ALIGN(size);
+     defer_header *h;
+ 
+-    EnterCriticalSection(&g_dq_cs);
++    hle_d3d8_state_lock();
+     if (g_dq_len + need > g_dq_cap) {
+         size_t cap = g_dq_cap ? g_dq_cap * 2 : (size_t)1 << 20;
+         uint8_t *grown;
+@@ -803,7 +822,7 @@ void hle_d3d8_defer_op(void (*fn)(const void *arg), const void *arg, size_t size
+         grown = (uint8_t *)realloc(g_dq, cap);
+         if (!grown) {
+             /* No room: run what is queued and then this, in order. */
+-            LeaveCriticalSection(&g_dq_cs);
++            hle_d3d8_state_unlock();
+             hle_d3d8_defer_flush();
+             g_dq_runner = GetCurrentThreadId();
+             fn(arg);
+@@ -820,7 +839,7 @@ void hle_d3d8_defer_op(void (*fn)(const void *arg), const void *arg, size_t size
+     if (size)
+         memcpy(h + 1, arg, size);
+     g_dq_len += need;
+-    LeaveCriticalSection(&g_dq_cs);
++    hle_d3d8_state_unlock();
+ 
+     /* A title that goes a long way between swaps (a loading screen that
+      * draws without presenting) must not grow the queue without bound. */
+@@ -836,7 +855,7 @@ void hle_d3d8_defer_flush(void)
+ 
+     if (g_defer <= 0)
+         return;
+-    EnterCriticalSection(&g_dq_cs);
++    hle_d3d8_state_lock();
+     g_dq_runner = GetCurrentThreadId();
+     for (off = 0; off < g_dq_len; ) {
+         defer_header *h = (defer_header *)(g_dq + off);
+@@ -847,7 +866,7 @@ void hle_d3d8_defer_flush(void)
+     g_dq_len = 0;
+     g_dq_runner = 0;
+     g_dq_flushes++;
+-    LeaveCriticalSection(&g_dq_cs);
++    hle_d3d8_state_unlock();
+     if ((g_dq_flushes & 4095u) == 1) {
+         fprintf(stderr, "[HLE-D3D8] deferred frames: %lu flushes (%lu early), "
+                 "%lu calls run\n", g_dq_flushes, g_dq_early, g_dq_ops_run);
+diff --git a/src/hle/hle_d3d8_record.h b/src/hle/hle_d3d8_record.h
+index 392c2e1..6375020 100644
+--- a/src/hle/hle_d3d8_record.h
++++ b/src/hle/hle_d3d8_record.h
+@@ -54,6 +54,11 @@ void hle_d3d8_capture_swap(unsigned long swaps, uint32_t width, uint32_t height)
+ /* True while a frame is being recorded. */
+ int hle_d3d8_capture_active(void);
+ 
++/* Serialize host push-buffer state and deferred renderer operations. The
++ * lock is recursive; never hold it across original guest API calls. */
++void hle_d3d8_state_lock(void);
++void hle_d3d8_state_unlock(void);
++
+ /* Capture the next frame, whatever swap it turns out to be. This is the
+  * answer to "it looks wrong here": a swap number has to be guessed before
+  * the run, and nobody knows in advance which swap they will be standing on
+diff --git a/src/hle/hle_d3d8_texture.c b/src/hle/hle_d3d8_texture.c
+index f46ea4b..fa567f0 100644
+--- a/src/hle/hle_d3d8_texture.c
++++ b/src/hle/hle_d3d8_texture.c
+@@ -1901,6 +1901,8 @@ static int lazy_textures_on(void)
+  * bind right from the methods alone. Turok: Evolution's terrain swapped two
+  * meshes' textures for one frame in forty or so -- a patch of bare ground or
+  * a missing water surface flickering in. */
++/* Accessed under the shared push-buffer state lock, including the pending
++ * binds that SetTexture publishes before SetStateVB moves them here. */
+ #define TEX_QUEUE 32u
+ typedef struct { uint32_t lo, hi, mask, tex[MAX_STAGES]; } TextureBindSpan;
+ static TextureBindSpan g_tex_q[TEX_QUEUE];
+@@ -1982,13 +1984,15 @@ void hle_d3d8_apply_pending_textures(void)
+ {
+     uint32_t stage;
+ 
++    hle_d3d8_state_lock();
+     hle_d3d8_texture_queue_flush();
+-    if (!g_pending_mask)
+-        return;
+-    for (stage = 0; stage < MAX_STAGES; stage++)
+-        if (g_pending_mask & (1u << stage))
+-            shadow_set_texture(stage, g_pending_texture[stage]);
+-    g_pending_mask = 0;
++    if (g_pending_mask) {
++        for (stage = 0; stage < MAX_STAGES; stage++)
++            if (g_pending_mask & (1u << stage))
++                shadow_set_texture(stage, g_pending_texture[stage]);
++        g_pending_mask = 0;
++    }
++    hle_d3d8_state_unlock();
+ }
+ 
+ uint32_t hle_d3d8_push_position(void);
+@@ -2011,6 +2015,7 @@ HLE_EXPORT(D3DDevice_SetTexture)
+     }
+     before = hle_d3d8_push_position();
+     HLE_CALL_ORIGINAL(D3DDevice_SetTexture);
++    hle_d3d8_state_lock();
+     after = hle_d3d8_push_position();
+     /* Some XDK versions hold SetTexture until the next draw. Until then the
+      * title's own pushed draws still run with what the stage had -- Turok:
+@@ -2032,11 +2037,13 @@ HLE_EXPORT(D3DDevice_SetTexture)
+             if (span) {
+                 span->tex[stage] = texture;
+                 g_pending_mask &= ~mask;
++                hle_d3d8_state_unlock();
+                 return;
+             }
+         }
+         g_pending_texture[stage] = texture;
+         g_pending_mask |= mask;
++        hle_d3d8_state_unlock();
+         return;
+     }
+     /* Deferred (RECOMP_HLE_D3D8_DEFER), the host side runs when the frame is
+@@ -2050,6 +2057,7 @@ HLE_EXPORT(D3DDevice_SetTexture)
+     } else {
+         shadow_set_texture(stage, texture);
+     }
++    hle_d3d8_state_unlock();
+ }
+ 
+ /* void __fastcall D3DDevice_SwitchTexture(DWORD Method, DWORD Data,
+diff --git a/src/hle/hle_d3d8_vertex.c b/src/hle/hle_d3d8_vertex.c
+index ad7982c..6c7d232 100644
+--- a/src/hle/hle_d3d8_vertex.c
++++ b/src/hle/hle_d3d8_vertex.c
+@@ -84,7 +84,7 @@ static uint32_t g_stream0_stride;
+ static uint32_t g_stream_vb[16], g_stream_stride[16];   /* every stream, 0 included */
+ static uint32_t g_base_vertex;
+ static int      g_base_vertex_seen;  /* CDevice_SetStateVB has run */
+-static int      g_in_notinline;      /* inside SetVertexShaderConstantNotInline */
++static RECOMP_TLS int g_in_notinline; /* inside SetVertexShaderConstantNotInline */
+ static unsigned long g_skip_no_stream, g_skip_range;
+ 
+ /* Vertex arrays the title programs itself, through BeginPush and EndPush.
+@@ -863,14 +863,20 @@ static unsigned long g_simple_by_walk;
+ 
+ int hle_d3d8_queue_simple_state(uint32_t lo, uint32_t hi, uint32_t method, uint32_t value)
+ {
+-    if (!hle_d3d8_simple_states_by_walk() || g_simple_n >= SIMPLE_QUEUE)
++    if (!hle_d3d8_simple_states_by_walk())
+         return 0;
++    hle_d3d8_state_lock();
++    if (g_simple_n >= SIMPLE_QUEUE) {
++        hle_d3d8_state_unlock();
++        return 0;
++    }
+     g_simple_q[g_simple_n].lo = lo;
+     g_simple_q[g_simple_n].hi = hi;
+     g_simple_q[g_simple_n].method = method;
+     g_simple_q[g_simple_n].value = value;
+     g_simple_n++;
+     g_simple_by_walk++;
++    hle_d3d8_state_unlock();
+     return 1;
+ }
+ 
+@@ -902,20 +908,11 @@ static void flush_simple_states(void)
+     g_simple_n = 0;
+ }
+ 
+-void hle_d3d8_push_constants_sync(void)
++static void push_constants_walk(void)
+ {
+     uint32_t device, put, va, ret = 0, words = 0;
+     int jumps = 0;
+     int inl = hle_d3d8_pb_inline_on();
+-    /* Not re-entrant: an immediate-mode draw from the walk goes through
+-     * hle_d3d8_shadow_draw, which syncs before drawing. The walk in progress
+-     * is already applying everything in order, so the nested call has
+-     * nothing to do -- and starting again from g_pb_scan, which only moves
+-     * when a walk ends, would replay the same span and recurse until the
+-     * stack ran out. Per thread, as the walk is. */
+-    if (walking)
+-        return;
+-
+     if (!pb_on() || !hle_var_D3D_g_pDevice || !hle_d3d8_shadow_device())
+         return;
+     device = HLE_MEM32(hle_var_D3D_g_pDevice);
+@@ -1083,7 +1080,6 @@ void hle_d3d8_push_constants_sync(void)
+     walking = 0;
+     return;
+ resync:
+-    walking = 0;
+     pb_flush();
+     flush_simple_states();
+     hle_d3d8_texture_queue_flush();
+@@ -1098,6 +1094,18 @@ resync:
+                     g_pb_walks);
+     }
+     g_pb_scan = put;
++    walking = 0;
++}
++
++void hle_d3d8_push_constants_sync(void)
++{
++    /* A draw from the walk can sync again. Skip that recursion, but
++     * serialize separate threads: the cursor and bind queues are shared. */
++    if (walking)
++        return;
++    hle_d3d8_state_lock();
++    push_constants_walk();
++    hle_d3d8_state_unlock();
+ }
+ 
+ /* Title RAM or the contiguous window. */
+@@ -1247,6 +1255,7 @@ HLE_EXPORT(CDevice_SetStateVB)
+         HLE_RETURN(0u);
+     before = push_position();
+     HLE_CALL_ORIGINAL(CDevice_SetStateVB);
++    hle_d3d8_state_lock();
+     after = push_position();
+     g_base_vertex = base;
+     g_base_vertex_seen = 1;
+@@ -1257,6 +1266,7 @@ HLE_EXPORT(CDevice_SetStateVB)
+           hle_d3d8_texture_queue_span(before, after)))
+         hle_d3d8_apply_pending_textures();
+     hle_d3d8_apply_pending_constants();
++    hle_d3d8_state_unlock();
+ }
+ 
+ void hle_d3d8_push_skip(void);
+@@ -1550,7 +1560,7 @@ static int lazy_constants_on(void)
+ }
+ 
+ /* After a setter's own body: at once, or held, by whether the body wrote. */
+-static void api_constants(uint32_t reg, uint32_t data, uint32_t count, uint32_t push_before)
++static void record_api_constants(uint32_t reg, uint32_t data, uint32_t count, uint32_t push_before)
+ {
+     uint32_t i;
+ 
+@@ -1600,20 +1610,29 @@ static void api_constants(uint32_t reg, uint32_t data, uint32_t count, uint32_t
+                 "them at once)\n");
+ }
+ 
++static void api_constants(uint32_t reg, uint32_t data, uint32_t count, uint32_t push_before)
++{
++    hle_d3d8_state_lock();
++    record_api_constants(reg, data, count, push_before);
++    hle_d3d8_state_unlock();
++}
++
+ void hle_d3d8_apply_pending_constants(void)
+ {
+     uint32_t r, first;
+ 
+-    if (!g_pending_c_any)
+-        return;
+-    for (r = 0; r < MAX_CONSTANT_REGISTERS; r++) {
+-        if (!g_pending_c_mark[r])
+-            continue;
+-        for (first = r; r < MAX_CONSTANT_REGISTERS && g_pending_c_mark[r]; r++)
+-            g_pending_c_mark[r] = 0;
+-        host_vsh_set_constant((int)first, g_pending_c[first], (int)(r - first));
++    hle_d3d8_state_lock();
++    if (g_pending_c_any) {
++        for (r = 0; r < MAX_CONSTANT_REGISTERS; r++) {
++            if (!g_pending_c_mark[r])
++                continue;
++            for (first = r; r < MAX_CONSTANT_REGISTERS && g_pending_c_mark[r]; r++)
++                g_pending_c_mark[r] = 0;
++            host_vsh_set_constant((int)first, g_pending_c[first], (int)(r - first));
++        }
++        g_pending_c_any = 0;
+     }
+-    g_pending_c_any = 0;
++    hle_d3d8_state_unlock();
+ }
+ 
+ /* void __fastcall D3DDevice_SetVertexShaderConstant1(int Register,
+@@ -1787,20 +1806,23 @@ void hle_d3d8_push_skip(void)
+     uint32_t device, put;
+     static int walk = -1;
+ 
++    hle_d3d8_state_lock();
+     if (!g_pb_scan || !hle_var_D3D_g_pDevice)
+-        return;
++        goto out;
+     if (walk < 0)
+         walk = xbox_EnvSwitch("RECOMP_HLE_D3D8_PB_SKIP_WALK", 1);
+     if (walk && !g_w_nodraw) {
+         g_w_nodraw = 1;
+         hle_d3d8_push_constants_sync();
+         g_w_nodraw = 0;
+-        return;
++        goto out;
+     }
+     device = HLE_MEM32(hle_var_D3D_g_pDevice);
+     if (!device || !guest_readable(device, 4u))
+-        return;
++        goto out;
+     put = HLE_MEM32(device);
+     if (put && guest_readable(put, 4u))
+         g_pb_scan = put;
++out:
++    hle_d3d8_state_unlock();
+ }

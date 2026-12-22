@@ -1,0 +1,9 @@
+#pragma once
+
+/* Copy this file to coopnet_local_config.h (gitignored) to bake in a live
+ * coop-forwarder endpoint when building release binaries. */
+#define COOPNET_MOD_GAME_ID        "cat-in-the-hat"
+#define COOPNET_MOD_DISCOVERY_URL  ""
+#define COOPNET_MOD_DHT_PUBKEY_HEX ""
+#define COOPNET_MOD_FALLBACK_HOST  ""
+#define COOPNET_MOD_FALLBACK_PORT  27800

@@ -1,0 +1,20 @@
+diff --git a/src/audio/SDL_audio.c b/src/audio/SDL_audio.c
+--- a/src/audio/SDL_audio.c
++++ b/src/audio/SDL_audio.c
+@@ -1273,7 +1273,15 @@ bool SDL_PlaybackAudioThreadIterate(SDL_AudioDevice *device)
+                             ConvertAudio(br / SDL_AUDIO_FRAMESIZE(device->spec), device->work_buffer, device->spec.format, device->spec.channels, NULL,
+                                          device->work_buffer, device->spec.format, device->spec.channels, device->chmap, NULL, 1.0f);
+                         }
+-                        MixFloat32Audio(mix_buffer, (float *) device->work_buffer, br);
++                        if (postmix) {
++                            // Keep headroom for the callback; SDL_MixAudio clips after each stream.
++                            const float *samples = (const float *) device->work_buffer;
++                            for (int i = 0; i < br / (int) sizeof(float); ++i) {
++                                mix_buffer[i] += samples[i];
++                            }
++                        } else {
++                            MixFloat32Audio(mix_buffer, (float *) device->work_buffer, br);
++                        }
+                     }
+                 }
+ 

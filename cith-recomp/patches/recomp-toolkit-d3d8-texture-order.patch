@@ -1,0 +1,154 @@
+diff --git a/src/hle/hle_d3d8_texture.c b/src/hle/hle_d3d8_texture.c
+index 9405e57..f46ea4b 100644
+--- a/src/hle/hle_d3d8_texture.c
++++ b/src/hle/hle_d3d8_texture.c
+@@ -1902,10 +1902,24 @@ static int lazy_textures_on(void)
+  * meshes' textures for one frame in forty or so -- a patch of bare ground or
+  * a missing water surface flickering in. */
+ #define TEX_QUEUE 32u
+-static struct { uint32_t lo, hi, mask, tex[MAX_STAGES]; } g_tex_q[TEX_QUEUE];
++typedef struct { uint32_t lo, hi, mask, tex[MAX_STAGES]; } TextureBindSpan;
++static TextureBindSpan g_tex_q[TEX_QUEUE];
+ static uint32_t g_tex_n;
+ static unsigned long g_tex_by_walk;
+ 
++static TextureBindSpan *tex_queue_add(uint32_t lo, uint32_t hi, uint32_t mask)
++{
++    TextureBindSpan *span;
++    if (g_tex_n >= TEX_QUEUE)
++        return NULL;
++    span = &g_tex_q[g_tex_n++];
++    span->lo = lo;
++    span->hi = hi;
++    span->mask = mask;
++    g_tex_by_walk++;
++    return span;
++}
++
+ static void tex_queue_apply(uint32_t i)
+ {
+     uint32_t stage;
+@@ -1949,19 +1963,14 @@ void hle_d3d8_texture_queue_reach(uint32_t addr)
+  * for the walk. 0 when they cannot be held, and are to be made at once. */
+ int hle_d3d8_texture_queue_span(uint32_t lo, uint32_t hi)
+ {
+-    uint32_t stage;
++    TextureBindSpan *span;
+ 
+     if (!g_pending_mask)
+         return 1;
+-    if (g_tex_n >= TEX_QUEUE)
++    span = tex_queue_add(lo, hi, g_pending_mask);
++    if (!span)
+         return 0;
+-    g_tex_q[g_tex_n].lo = lo;
+-    g_tex_q[g_tex_n].hi = hi;
+-    g_tex_q[g_tex_n].mask = g_pending_mask;
+-    for (stage = 0; stage < MAX_STAGES; stage++)
+-        g_tex_q[g_tex_n].tex[stage] = g_pending_texture[stage];
+-    g_tex_n++;
+-    g_tex_by_walk++;
++    memcpy(span->tex, g_pending_texture, sizeof span->tex);
+     g_pending_mask = 0;
+     return 1;
+ }
+@@ -1982,11 +1991,15 @@ void hle_d3d8_apply_pending_textures(void)
+     g_pending_mask = 0;
+ }
+ 
++uint32_t hle_d3d8_push_position(void);
++int hle_d3d8_textures_by_walk(void);
++
+ HLE_EXPORT(D3DDevice_SetTexture)
+ {
+     static int seen;
+     uint32_t stage = HLE_ARG(0);
+     uint32_t texture = HLE_ARG(1);
++    uint32_t before, after;
+ 
+     if (!seen) {
+         seen = 1;
+@@ -1996,9 +2009,10 @@ HLE_EXPORT(D3DDevice_SetTexture)
+         fprintf(stderr, "[HLE] D3DDevice_SetTexture: original body missing -- regenerate the lift\n");
+         HLE_RETURN(0x80004005u);
+     }
++    before = hle_d3d8_push_position();
+     HLE_CALL_ORIGINAL(D3DDevice_SetTexture);
+-    /* Lazy, as the XDK's own is: SetTexture only records the texture, and the
+-     * XDK writes it into the push buffer when it next draws. Until then the
++    after = hle_d3d8_push_position();
++    /* Some XDK versions hold SetTexture until the next draw. Until then the
+      * title's own pushed draws still run with what the stage had -- Turok:
+      * Evolution sets a soldier's skin through the API while the last of a
+      * row of grass clumps it pushed itself is still queued, and bound at
+@@ -2008,10 +2022,21 @@ HLE_EXPORT(D3DDevice_SetTexture)
+      * it when the walk reaches it. RECOMP_HLE_D3D8_LAZY_TEXTURES=0 binds at
+      * once, as before. */
+     if (!hle_d3d8_defer_recording() && stage < MAX_STAGES && lazy_textures_on()) {
++        uint32_t mask = 1u << stage;
+         if (texture && obj_field(texture, 16))
+             g_stage_size[stage] = obj_field(texture, 16);
++        /* Some XDK builds emit the bind here. Do not defer those binds to
++         * SetStateVB, which can run after a newer SwitchTexture packet. */
++        if (before && after != before && hle_d3d8_textures_by_walk()) {
++            TextureBindSpan *span = tex_queue_add(before, after, mask);
++            if (span) {
++                span->tex[stage] = texture;
++                g_pending_mask &= ~mask;
++                return;
++            }
++        }
+         g_pending_texture[stage] = texture;
+-        g_pending_mask |= 1u << stage;
++        g_pending_mask |= mask;
+         return;
+     }
+     /* Deferred (RECOMP_HLE_D3D8_DEFER), the host side runs when the frame is
+diff --git a/src/hle/hle_d3d8_vertex.c b/src/hle/hle_d3d8_vertex.c
+index 793ee1f..ad7982c 100644
+--- a/src/hle/hle_d3d8_vertex.c
++++ b/src/hle/hle_d3d8_vertex.c
+@@ -67,7 +67,7 @@ int  hle_d3d8_pb_inline_on(void);
+ /* Textures the XDK flushes at CDevice_SetStateVB bound by the walk, when it
+  * reaches them, rather than at the call (hle_d3d8_texture_queue_span).
+  * RECOMP_HLE_D3D8_TEX_BY_WALK=0 binds them at the call. */
+-static int textures_by_walk(void)
++int hle_d3d8_textures_by_walk(void)
+ {
+     static int on = -1;
+     if (on < 0)
+@@ -545,10 +545,15 @@ static int pb_trace(void)
+ #define PB_SIMPLE_END       0x038Cu
+ #define PB_SWATH            0x09F8u
+ 
++static int pb_texture_method(uint32_t method)
++{
++    return method >= PB_TEX_FIRST && method < PB_TEX_END && (method & 0x3Cu) <= 0x04u;
++}
++
+ static int pb_inline_method(uint32_t method)
+ {
+     return method == PB_BEGIN_END || (method >= PB_VDATA_FIRST && method < PB_VDATA_END) ||
+-           (method >= PB_TEX_FIRST && method < PB_TEX_END && (method & 0x3Cu) <= 0x04u);
++           pb_texture_method(method);
+ }
+ 
+ /* The walk's own copy of the vertex arrays. Not g_push_*: the XDK's own draw
+@@ -1051,7 +1056,7 @@ void hle_d3d8_push_constants_sync(void)
+                         hle_d3d8_pb_clear(v, g_clear_reg[1], g_clear_reg[0],
+                                           g_clear_reg[3], g_clear_reg[4]);
+                     }
+-                } else if (inl && g_w_nodraw && (pb_inline_method(m) ||
++                } else if (inl && g_w_nodraw && !pb_texture_method(m) && (pb_inline_method(m) ||
+                                                  m == PB_ELEM16 || m == PB_ELEM32 ||
+                                                  m == PB_DRAW_ARRAYS || m == PB_INLINE_ARRAY)) {
+                     /* a replaced call's own draw: it draws, not the walk */
+@@ -1248,7 +1253,7 @@ HLE_EXPORT(CDevice_SetStateVB)
+     /* The XDK's lazy state goes out here, textures among it: into the push
+      * buffer, where the walk binds them in the buffer's order
+      * (hle_d3d8_texture_queue_span), else at once. */
+-    if (!(textures_by_walk() && before && after != before &&
++    if (!(hle_d3d8_textures_by_walk() && before && after != before &&
+           hle_d3d8_texture_queue_span(before, after)))
+         hle_d3d8_apply_pending_textures();
+     hle_d3d8_apply_pending_constants();

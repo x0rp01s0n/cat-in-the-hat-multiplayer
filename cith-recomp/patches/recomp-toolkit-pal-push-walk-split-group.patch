@@ -1,0 +1,96 @@
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -4647,6 +4647,15 @@
+ static int           g_pbi_group;
+ static float         g_pbi_part[16][4];
+ 
++void hle_d3d8_pb_inline_discard(void)
++{
++    if (!g_pbi_group)
++        return;
++    g_inline_on = 0;
++    g_inline_nverts = 0;
++    g_pbi_group = 0;
++}
++
+ int hle_d3d8_pb_inline_on(void)
+ {
+     static int on = -1;
+@@ -4696,9 +4705,7 @@
+                 pushed_program_end(&s);
+                 g_pbi_drawn++;
+             }
+-            g_inline_on = 0;
+-            g_inline_nverts = 0;
+-            g_pbi_group = 0;
++            hle_d3d8_pb_inline_discard();
+             if (g_pbi_groups == 1 || (g_pbi_groups % 10000u) == 0)
+                 fprintf(stderr, "[HLE-D3D8] push buffer immediate mode: %lu begin/end "
+                         "group(s), %lu drawn\n", g_pbi_groups, g_pbi_drawn);
+@@ -4842,8 +4849,13 @@
+      * puts it up with one such quad; skipped with End's own writes below,
+      * it collected no vertices and every frame stayed black. Walked here,
+      * while the group is open, they reach inline_vertex_data. */
+-    if (g_inline_on)
++    hle_d3d8_state_lock();
++    if (g_inline_on) {
+         hle_d3d8_push_constants_sync();
++        /* This wrapper owns the submission, even if Begin was inlined. */
++        g_pbi_group = 0;
++    }
++    hle_d3d8_state_unlock();
+     HLE_CALL_ORIGINAL(D3DDevice_End);
+     hle_d3d8_push_skip();   /* its own vertex writes: drawn here, not by the walk */
+     if (g_inline_on) {
+--- a/src/hle/hle_d3d8_vertex.c
++++ b/src/hle/hle_d3d8_vertex.c
+@@ -434,6 +434,7 @@
+ #define PB_VDATA_END        0x1B00u
+ int  hle_d3d8_pb_inline_on(void);
+ void hle_d3d8_pb_inline_method(uint32_t method, uint32_t value);
++void hle_d3d8_pb_inline_discard(void);
+ 
+ /* ...and a stage's texture, SET_TEXTURE_OFFSET / _FORMAT (0x1B00 and 0x1B04,
+  * 64 bytes a stage, four stages), which the same build writes inline too. */
+@@ -842,6 +843,13 @@
+     }
+ }
+ 
++static void pb_discard_group(void)
++{
++    g_w_group = 0;
++    g_w_nidx = g_w_ninl = 0;
++    hle_d3d8_pb_inline_discard();
++}
++
+ /* Set while a walk runs on this thread: its draws are the title's own. */
+ static RECOMP_TLS int walking;
+ 
+@@ -1056,7 +1064,17 @@
+                 } else if (inl && g_w_nodraw && !pb_texture_method(m) && (pb_inline_method(m) ||
+                                                  m == PB_ELEM16 || m == PB_ELEM32 ||
+                                                  m == PB_DRAW_ARRAYS || m == PB_INLINE_ARRAY)) {
+-                    /* a replaced call's own draw: it draws, not the walk */
++                    /* A replaced draw can publish a partial group while
++                     * waiting for push space. If an earlier walk saw its
++                     * Begin, consume this End without drawing it again. */
++                    if (m == PB_BEGIN_END && !v && g_w_group) {
++                        static int noted;
++                        pb_discard_group();
++                        if (!noted) {
++                            noted = 1;
++                            fprintf(stderr, "[HLE-D3D8] discarded a partial push-buffer group for a replaced draw\n");
++                        }
++                    }
+                 } else if (inl && pb_array_method(m)) {
+                     pb_flush();
+                     pb_array_apply(m, v);
+@@ -1084,6 +1102,8 @@
+     flush_simple_states();
+     hle_d3d8_texture_queue_flush();
+     g_pb_resyncs++;
++    /* The skipped span may have contained the End of an open raw group. */
++    pb_discard_group();
+     {
+         static int said;
+         if (said++ < 3)

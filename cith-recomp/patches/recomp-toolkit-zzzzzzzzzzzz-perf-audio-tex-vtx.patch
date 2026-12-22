@@ -1,0 +1,589 @@
+--- a/src/hle/audio_output_sdl.c
++++ b/src/hle/audio_output_sdl.c
+@@ -82,7 +82,12 @@
+     uint32_t dry, joins, bad_joins, gain_steps, big_gain_steps, remade, level_steps;
+     float    last_levels[2][RECOMP_SPEAKERS];
+     float    last_gain;
+-    float    hrir_history[HRIR_HISTORY];
++    float    hrir_history[HRIR_HISTORY * 2u];
++    float    hrir_rev_kernel[2][HRIR_HISTORY];
++    uint32_t hrir_ear_lo[2], hrir_ear_hi[2], hrir_len_cached;
++    float    hrir_cached_scale;
++    RecompAudioHrir hrir_cached_src;
++    int      hrir_cached_valid;
+     uint32_t hrir_pos;
+     int      hrir_active;
+     int16_t  tail[2];
+@@ -126,6 +131,7 @@
+ /* Voices let go of by release_voice, playing out what they hold. */
+ #define DRAINING_MAX 128u
+ static SDL_AudioStream  *g_draining[DRAINING_MAX];
++static uint32_t          g_draining_count;
+ static slot_mix          g_mixes[VOICE_COUNT];
+ static submix            g_submixes[SUBMIXES];
+ static int               g_reported_nonzero[VOICE_COUNT];
+@@ -368,23 +374,7 @@
+         buf = grown;
+         cap = need;
+     }
+-    if (gain <= 0.0f && !send_out) {
+-        memset(buf, 0, need);
+-        *out_bytes = need;
+-        return buf;
+-    }
+-    float into[2][RECOMP_FOLD_MAX_CHANNELS];
+-    float spatial[2][RECOMP_FOLD_MAX_CHANNELS] = {{0}};
+-    float kernel[2][HRIR_HISTORY];
+-    uint32_t ear_lo[2], ear_hi[2];
+-    uint32_t hrir_len = channels == 1u && mix->hrir.enabled ?
+-        make_hrir_kernel(&mix->hrir, (float)v->sample_rate *
+-                         SDL_GetAudioStreamFrequencyRatio(v->stream) / 48000.0f,
+-                         kernel, ear_lo, ear_hi) : 0u;
+-    uint32_t n = g_out_channels, k;
+     float *sendp = NULL;
+-
+-    /* The reverb send, filtered as the dry path is, in channel 0. */
+     if (send_out) {
+         if (need > sendcap) {
+             float *grown = (float *)realloc(sendbuf, need);
+@@ -397,14 +387,33 @@
+         sendp = sendbuf;
+         *send_out = sendbuf;
+     }
++    /* Both stream and reverb send have SDL_SetAudioStreamGain(..., gain), so a
++     * silent voice contributes zero to both dry and wet paths. */
++    if (gain <= 0.0f) {
++        if (v->hrir_active) {
++            memset(v->hrir_history, 0, sizeof v->hrir_history);
++            v->hrir_pos = 0;
++            v->hrir_active = 0;
++        }
++        memset(buf, 0, need);
++        *out_bytes = need;
++        return buf;
++    }
++
++    float into[2][RECOMP_FOLD_MAX_CHANNELS];
++    float spatial[2][RECOMP_FOLD_MAX_CHANNELS] = {{0}};
++    uint32_t n = g_out_channels, k;
++    int can_hrir = (channels == 1u && mix->hrir.enabled);
++    int has_dry = 0, has_spatial = 0, has_reverb = 0;
+ 
+-    int has_spatial = 0;
+-    for (c = 0; c < 2u; c++)
++    for (c = 0; c < 2u; c++) {
++        if (sendp && fabsf(mix->reverb[c]) > 1e-6f)
++            has_reverb = 1;
+         for (k = 0; k < n; k++) {
+             into[c][k] = 0.0f;
+             for (s = 0; s < RECOMP_SPEAKERS; s++) {
+                 into[c][k] += mix->levels[c][s] * g_fold[s][k];
+-                if (hrir_len && (s == RECOMP_SPEAKER_FRONT_LEFT || s == RECOMP_SPEAKER_FRONT_RIGHT ||
++                if (can_hrir && (s == RECOMP_SPEAKER_FRONT_LEFT || s == RECOMP_SPEAKER_FRONT_RIGHT ||
+                                  s == RECOMP_SPEAKER_BACK_LEFT || s == RECOMP_SPEAKER_BACK_RIGHT)) {
+                     uint32_t ear = s == RECOMP_SPEAKER_FRONT_RIGHT || s == RECOMP_SPEAKER_BACK_RIGHT;
+                     float spatial_gain = mix->xtlk[c][s] * g_fold[s][k];
+@@ -414,23 +423,120 @@
+                         has_spatial = 1;
+                 }
+             }
++            if (fabsf(into[c][k]) > 1e-6f)
++                has_dry = 1;
++        }
++    }
++
++    if (!has_dry && !has_spatial && !has_reverb) {
++        if (v->hrir_active) {
++            memset(v->hrir_history, 0, sizeof v->hrir_history);
++            v->hrir_pos = 0;
++            v->hrir_active = 0;
++        }
++        memset(buf, 0, need);
++        *out_bytes = need;
++        return buf;
++    }
++
++    uint32_t hrir_len = 0u;
++    if (can_hrir && has_spatial) {
++        float scale = (float)v->sample_rate *
++                      SDL_GetAudioStreamFrequencyRatio(v->stream) / 48000.0f;
++        if (!v->hrir_cached_valid || v->hrir_cached_scale != scale ||
++            memcmp(&v->hrir_cached_src, &mix->hrir, sizeof mix->hrir) != 0) {
++            float kernel[2][HRIR_HISTORY];
++            v->hrir_len_cached = make_hrir_kernel(&mix->hrir, scale, kernel,
++                                                  v->hrir_ear_lo, v->hrir_ear_hi);
++            for (uint32_t ear = 0; ear < 2u; ear++) {
++                uint32_t lo = v->hrir_ear_lo[ear], hi = v->hrir_ear_hi[ear];
++                if (hi > lo) {
++                    uint32_t cnt = hi - lo;
++                    for (uint32_t t = 0; t < cnt; t++)
++                        v->hrir_rev_kernel[ear][t] = kernel[ear][hi - 1u - t];
++                }
++            }
++            v->hrir_cached_scale = scale;
++            v->hrir_cached_src = mix->hrir;
++            v->hrir_cached_valid = 1;
+         }
+-    if (!has_spatial)
+-        hrir_len = 0u;
++        hrir_len = v->hrir_len_cached;
++    }
+     if (!hrir_len && v->hrir_active) {
+         memset(v->hrir_history, 0, sizeof v->hrir_history);
+         v->hrir_pos = 0;
+     }
+     v->hrir_active = hrir_len != 0u;
+ 
++    /* Fast path for 16-bit mono stereo-output voices (the dominant 3D SFX case). */
++    if (channels == 1u && bits == 16u && n == 2u && !mix->filter.low_pass) {
++        const float inv32768 = 1.0f / 32768.0f;
++        const float i0 = into[0][0], i1 = into[0][1];
++        const float rev0 = sendp ? mix->reverb[0] : 0.0f;
++        if (!hrir_len) {
++            for (f = 0; f < frames; f++) {
++                int16_t s16;
++                memcpy(&s16, pcm + (size_t)f * 2u, 2u);
++                float x = (float)s16 * inv32768;
++                buf[(size_t)f * 2u]      = x * i0;
++                buf[(size_t)f * 2u + 1u] = x * i1;
++                if (sendp)
++                    sendp[(size_t)f * 2u] = x * rev0;
++            }
++        } else {
++            const uint32_t lo0 = v->hrir_ear_lo[0], hi0 = v->hrir_ear_hi[0];
++            const uint32_t lo1 = v->hrir_ear_lo[1], hi1 = v->hrir_ear_hi[1];
++            const uint32_t len0 = hi0 > lo0 ? hi0 - lo0 : 0u;
++            const uint32_t len1 = hi1 > lo1 ? hi1 - lo1 : 0u;
++            const float *rk0 = v->hrir_rev_kernel[0];
++            const float *rk1 = v->hrir_rev_kernel[1];
++            const float sp00 = spatial[0][0], sp01 = spatial[0][1];
++            const float sp10 = spatial[1][0], sp11 = spatial[1][1];
++            float *hist = v->hrir_history;
++            uint32_t pos = v->hrir_pos;
++
++            for (f = 0; f < frames; f++) {
++                int16_t s16;
++                memcpy(&s16, pcm + (size_t)f * 2u, 2u);
++                float x = (float)s16 * inv32768;
++                hist[pos] = x;
++                hist[pos + HRIR_HISTORY] = x;
++                float ear0 = 0.0f, ear1 = 0.0f;
++                if (len0) {
++                    const float *h0 = hist + (pos + HRIR_HISTORY - (hi0 - 1u));
++                    for (uint32_t t = 0; t < len0; t++)
++                        ear0 += h0[t] * rk0[t];
++                }
++                if (len1) {
++                    const float *h1 = hist + (pos + HRIR_HISTORY - (hi1 - 1u));
++                    for (uint32_t t = 0; t < len1; t++)
++                        ear1 += h1[t] * rk1[t];
++                }
++                pos = (pos + 1u) & (HRIR_HISTORY - 1u);
++                buf[(size_t)f * 2u]      = x * i0 + ear0 * sp00 + ear1 * sp10;
++                buf[(size_t)f * 2u + 1u] = x * i1 + ear0 * sp01 + ear1 * sp11;
++                if (sendp)
++                    sendp[(size_t)f * 2u] = x * rev0;
++            }
++            v->hrir_pos = pos;
++        }
++        *out_bytes = need;
++        return buf;
++    }
++
+     for (f = 0; f < frames; f++) {
+         float *o = buf + (size_t)f * n;
+         for (k = 0; k < n; k++)
+             o[k] = 0.0f;
+         for (c = 0; c < channels && c < 2u; c++) {
+-            float x = bits == 8u ? ((float)pcm[f * frame + c] - 128.0f) / 128.0f
+-                                 : (float)(int16_t)(pcm[f * frame + c * 2u] |
+-                                                    pcm[f * frame + c * 2u + 1u] << 8) / 32768.0f;
++            float x;
++            if (bits == 8u) {
++                x = ((float)pcm[f * frame + c] - 128.0f) * (1.0f / 128.0f);
++            } else {
++                int16_t s16;
++                memcpy(&s16, pcm + (size_t)f * frame + (size_t)c * 2u, 2u);
++                x = (float)s16 * (1.0f / 32768.0f);
++            }
+             if (mix->filter.low_pass) {
+                 float high = x - m->svf_low[c] - mix->filter.one_over_q * m->svf_band[c];
+                 m->svf_band[c] += mix->filter.frequency * high;
+@@ -442,11 +548,24 @@
+             if (hrir_len) {
+                 float ear0 = 0.0f, ear1 = 0.0f;
+                 uint32_t pos = v->hrir_pos;
++                uint32_t lo0 = v->hrir_ear_lo[0], hi0 = v->hrir_ear_hi[0];
++                uint32_t lo1 = v->hrir_ear_lo[1], hi1 = v->hrir_ear_hi[1];
+                 v->hrir_history[pos] = x;
+-                for (k = ear_lo[0]; k < ear_hi[0]; k++)
+-                    ear0 += v->hrir_history[(pos - k) & (HRIR_HISTORY - 1u)] * kernel[0][k];
+-                for (k = ear_lo[1]; k < ear_hi[1]; k++)
+-                    ear1 += v->hrir_history[(pos - k) & (HRIR_HISTORY - 1u)] * kernel[1][k];
++                v->hrir_history[pos + HRIR_HISTORY] = x;
++                if (hi0 > lo0) {
++                    const float *h0 = v->hrir_history + (pos + HRIR_HISTORY - (hi0 - 1u));
++                    const float *rk0 = v->hrir_rev_kernel[0];
++                    uint32_t len0 = hi0 - lo0;
++                    for (uint32_t t = 0; t < len0; t++)
++                        ear0 += h0[t] * rk0[t];
++                }
++                if (hi1 > lo1) {
++                    const float *h1 = v->hrir_history + (pos + HRIR_HISTORY - (hi1 - 1u));
++                    const float *rk1 = v->hrir_rev_kernel[1];
++                    uint32_t len1 = hi1 - lo1;
++                    for (uint32_t t = 0; t < len1; t++)
++                        ear1 += h1[t] * rk1[t];
++                }
+                 v->hrir_pos = (pos + 1u) & (HRIR_HISTORY - 1u);
+                 for (k = 0; k < n; k++)
+                     o[k] += ear0 * spatial[0][k] + ear1 * spatial[1][k];
+@@ -814,6 +933,7 @@
+             SDL_DestroyAudioStream(g_draining[i]);
+             g_draining[i] = NULL;
+         }
++    g_draining_count = 0;
+     dev = (SDL_AudioDeviceID)SDL_SetAtomicInt(&g_device, 0);
+     if (dev)
+         SDL_CloseAudioDevice(dev);
+@@ -849,10 +969,14 @@
+ static void reap_draining(void)
+ {
+     uint32_t i;
++    if (!g_draining_count)
++        return;
+     for (i = 0; i < DRAINING_MAX; i++)
+         if (g_draining[i] && SDL_GetAudioStreamQueued(g_draining[i]) <= 0) {
+             SDL_DestroyAudioStream(g_draining[i]);
+             g_draining[i] = NULL;
++            if (g_draining_count > 0)
++                g_draining_count--;
+         }
+ }
+ 
+@@ -888,6 +1012,7 @@
+              * counters restart, as after a reset. */
+             SDL_FlushAudioStream(v->stream);
+             g_draining[i] = v->stream;
++            g_draining_count++;
+             v->stream = NULL;
+             /* Its send plays out with it, into the room. */
+             for (i = 0; v->send && i < DRAINING_MAX && g_draining[i]; i++)
+@@ -895,6 +1020,7 @@
+             if (v->send && i < DRAINING_MAX) {
+                 SDL_FlushAudioStream(v->send);
+                 g_draining[i] = v->send;
++                g_draining_count++;
+                 v->send = NULL;
+             }
+         }
+@@ -1266,8 +1392,16 @@
+     v->queued++;
+     ++g_submitted_buffers;
+     g_submitted_bytes += bytes;
+-    for (i = 0; i < bytes && !nonzero; ++i)
+-        nonzero = pcm[i] != silence;
++    {
++        uint64_t sil8 = silence ? 0x8080808080808080ULL : 0ULL;
++        for (i = 0; i + 8u <= bytes && !nonzero; i += 8u) {
++            uint64_t w;
++            memcpy(&w, pcm + i, 8u);
++            if (w != sil8) nonzero = 1;
++        }
++        for (; i < bytes && !nonzero; ++i)
++            nonzero = pcm[i] != silence;
++    }
+     if (nonzero)
+         ++g_nonzero_buffers;
+     if (recomp_verbose_logging() && (g_submitted_buffers == 1 || (nonzero && !g_reported_nonzero[slot])))
+--- a/src/hle/hle_dsound.c
++++ b/src/hle/hle_dsound.c
+@@ -666,7 +666,12 @@
+     if (bytes == 0u || b->data == 0u || bytes > sizeof pcm)
+         return;
+ 
+-    if (adpcm) {
++    int32_t base_vol = (int32_t)setting(b->iface, SET_VOLUME);
++    if (base_vol <= -10000) {
++        if (adpcm)
++            bits = 16u;
++        memset(pcm, bits == 8u ? 0x80 : 0, bytes);
++    } else if (adpcm) {
+         uint32_t block_bytes = XBOX_ADPCM_BLOCK_BYTES * channels;
+         uint32_t decoded_bytes = XBOX_ADPCM_BLOCK_SAMPLES * channels * 2u;
+         uint32_t written;
+@@ -1096,15 +1101,19 @@
+         uint64_t now = now_ms();
+         uint32_t i;
+ 
+-        lock();
++        /* Release lock between active voices so the main game thread never
++         * stalls behind a full 256-voice pump pass in audio-dense levels. */
+         for (i = 0; i < SLOTS; i++) {
+             Buffer *b = &g_buffers[i];
++            if (!*(volatile uint32_t *)&b->iface)
++                continue;
++            lock();
+             if (b->iface && b->output && b->output_model.playing)
+                 pump(b, now);
+             if (b->iface)
+                 notify_check(b, now);
++            unlock();
+         }
+-        unlock();
+         hle_dsound_stream_service(now);
+         hle_ds3d_service();
+         mixins_service(now);
+--- a/src/hle/hle_d3d8_texture.c
++++ b/src/hle/hle_d3d8_texture.c
+@@ -463,7 +463,7 @@
+             s = (s ^ p[i]) * 16777619u;
+         return s;
+     }
+-    step = words > 256 ? words / 256 : 1;
++    step = words > 64 ? words / 64 : 1;
+     for (i = 0, k = 0; i < words; i += step, k = (k + 1) & 3) {
+         memcpy(&w, p + (size_t)i * 8, 8);
+         h[k] = (h[k] ^ w) * 0x100000001B3ull;
+@@ -481,23 +481,35 @@
+  *
+  * So the check is tiered. A sample of level 0 is taken at every check, and
+  * the full hash only when the sample moved or the last full one is
+- * RECOMP_HLE_D3D8_TEX_FULL_EVERY frames old (8; 1 = every check, as before).
+- * A texture rewritten wholesale -- a streamed sprite frame, a decoded movie,
+- * a reused slot -- changes the sample and uploads the same frame. A small
+- * edit the sample misses uploads within that many frames instead of the
+- * next. Updates e->checksum, e->quick and e->full_swap. */
++ * RECOMP_HLE_D3D8_TEX_FULL_EVERY frames old (64; 1 = every check, as before).
++ * Periodic background full-hashes (when the quick sample matched) are also
++ * rate-limited to 4 textures per swap so rooms with 150+ textures loaded
++ * together never trigger a synchronized stutter frame. */
+ static int texels_changed(texture_entry *e, const texture_layout *t,
+                           unsigned long now)
+ {
+     static int full_every = -1;
++    static unsigned long budget_swap = (unsigned long)-1;
++    static int budget_used = 0;
+     uint32_t quick = texel_sample(t), sum;
+ 
+     if (full_every < 0) {
+         const char *v = getenv("RECOMP_HLE_D3D8_TEX_FULL_EVERY");
+-        full_every = v && atoi(v) > 0 ? atoi(v) : 32;
++        full_every = v && atoi(v) > 0 ? atoi(v) : 64;
++    }
++    if (quick == e->quick) {
++        if (now - e->full_swap < (unsigned long)full_every)
++            return 0;
++        if (full_every > 1) {
++            if (budget_swap != now) {
++                budget_swap = now;
++                budget_used = 0;
++            }
++            if (budget_used >= 4)
++                return 0;
++            budget_used++;
++        }
+     }
+-    if (quick == e->quick && now - e->full_swap < (unsigned long)full_every)
+-        return 0;
+     e->quick = quick;
+     e->full_swap = now;
+     sum = level0_checksum(t);
+@@ -1090,7 +1102,7 @@
+      * otherwise all take their full hash in the same frame, every 8th frame,
+      * which is a periodic spike rather than a cost spread across frames.
+      * texels_changed keeps each texture's phase from here on. */
+-    e->full_swap = now - ((va >> 5) ^ (data >> 12)) % 8u;
++    e->full_swap = now - ((va >> 5) ^ (data >> 12)) % 64u;
+     e->checked_swap = e->used_swap = now;
+     e->p8 = t.fmt == XFMT_P8;
+     e->pal_sum = 0;
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -6613,8 +6613,8 @@
+  * when the current program packs nothing, and NULL with *failed set when the
+  * copy cannot be made; otherwise the copy, and *stride grows to match. */
+ 
+-#define EXPAND_CACHE_SETS 256u
+-#define EXPAND_CACHE_WAYS 2u
++#define EXPAND_CACHE_SETS 512u
++#define EXPAND_CACHE_WAYS 4u
+ typedef struct {
+     const void *verts;
+     UINT vertices, in_stride, out_stride;
+@@ -6843,8 +6843,11 @@
+                 }
+             }
+             ExpandCacheEntry *ce = &set[0];
+-            if (set[1].buf == NULL || (set[0].buf != NULL && (int32_t)(set[1].stamp - set[0].stamp) < 0))
+-                ce = &set[1];
++            for (UINT w = 1; w < EXPAND_CACHE_WAYS; w++) {
++                if (set[w].buf == NULL) { ce = &set[w]; break; }
++                if (ce->buf != NULL && (int32_t)(set[w].stamp - ce->stamp) < 0)
++                    ce = &set[w];
++            }
+             if (out_bytes > ce->cap) {
+                 uint8_t *grown = (uint8_t *)realloc(ce->buf, out_bytes);
+                 if (!grown) { *failed = 1; return NULL; }
+@@ -6860,6 +6863,26 @@
+             if (!out) { *failed = 1; return NULL; }
+         }
+     }
++    if (!g_draw_overread && p->packed_count == 1 && base[0] &&
++        !p->packed_raw[0] && p->packed_format[0] == 0x16u) {
++        const uint8_t *src = (const uint8_t *)verts;
++        const uint8_t *pbase = base[0] + p->packed_offset[0];
++        const uint32_t pstride = sstride[0];
++        const uint32_t pout = p->packed_out[0];
++        uint8_t *dst = out;
++        for (v = 0; v < vertices; v++, src += in_stride, pbase += pstride, dst += out_stride) {
++            uint32_t bits;
++            float n[3];
++            memcpy(&bits, pbase, sizeof bits);
++            n[0] = (float)((int32_t)(bits << 21) >> 21) * (1.0f / 1023.0f);
++            n[1] = (float)((int32_t)(bits << 10) >> 21) * (1.0f / 1023.0f);
++            n[2] = (float)((int32_t)bits >> 22) * (1.0f / 511.0f);
++            memcpy(dst + pout, n, sizeof n);
++            memcpy(dst + shift, src, in_stride);
++        }
++        *stride = out_stride;
++        return out;
++    }
+     for (v = 0; v < vertices; v++) {
+         const uint8_t *src = (const uint8_t *)verts + (size_t)v * in_stride;
+         uint8_t *dst = out + (size_t)v * out_stride;
+--- a/src/hle/hle_d3d8_state.c
++++ b/src/hle/hle_d3d8_state.c
+@@ -114,6 +114,14 @@
+ static uint32_t g_prev_rs[XRS_COUNT];
+ static uint32_t g_prev_tss[STAGES][STAGE_SIZE];
+ static int      g_prev_valid;
++static int      g_rs_slot_lut[XRS_COUNT];
++static uint32_t g_ts_slot_lut[STAGE_SIZE];
++static uint32_t g_prev_tss_raw[STAGES][STAGE_SIZE];
++static int      g_rs_map_slots[64];
++static uint32_t g_ts_map_slots[32];
++static uint32_t g_ts_colorop_slot, g_ts_alphaop_slot;
++static int      rs_slot_compute(uint32_t state);
++static uint32_t ts_slot_compute(uint32_t x);
+ 
+ /* Each value is logged once. Texture operations are converted on every draw,
+  * so logging each occurrence would bury every other value under one. */
+@@ -178,6 +186,12 @@
+             g_layout == LAYOUT_PRE4034 ? "pre-4034 XDK" :
+             g_layout == LAYOUT_4034 ? "XDK 4034-4431" :
+             g_layout == LAYOUT_4432 ? "XDK 4432-4626" : "XDK 4627+");
++    for (uint32_t i = 0; i < XRS_COUNT; i++)
++        g_rs_slot_lut[i] = rs_slot_compute(i);
++    for (uint32_t i = 0; i < STAGE_SIZE; i++)
++        g_ts_slot_lut[i] = ts_slot_compute(i);
++    g_ts_colorop_slot = g_ts_slot_lut[12];
++    g_ts_alphaop_slot = g_ts_slot_lut[16];
+     g_state_ready = 1;
+     return 1;
+ }
+@@ -185,7 +199,7 @@
+ /* Where a state (numbered as in the 4627+ enumeration, MULTISAMPLETYPE
+  * included) sits in this title's array, or -1 when its XDK has no such state.
+  * See g_layout for the older layouts. */
+-static int rs_slot(uint32_t state)
++static int rs_slot_compute(uint32_t state)
+ {
+     if (g_layout == LAYOUT_4627)
+         return state > XRS_REMOVED ? (int)state - 1 : (int)state;
+@@ -225,15 +239,20 @@
+     return -1;
+ }
+ 
+-static uint32_t guest_rs(uint32_t state)
++static inline int rs_slot(uint32_t state)
+ {
+-    int slot = rs_slot(state);
++    return state < XRS_COUNT ? g_rs_slot_lut[state] : -1;
++}
++
++static inline uint32_t guest_rs(uint32_t state)
++{
++    int slot = state < XRS_COUNT ? g_rs_slot_lut[state] : -1;
+     return slot < 0 ? 0u : HLE_MEM32(hle_var_D3D_g_RenderState + 4u * (uint32_t)slot);
+ }
+ 
+ /* A texture stage state's slot (4039+ numbering, as g_ts_map has them) in
+  * this title's per-stage array. */
+-static uint32_t ts_slot(uint32_t x)
++static uint32_t ts_slot_compute(uint32_t x)
+ {
+     if (g_layout != LAYOUT_PRE4034)
+         return x;
+@@ -242,6 +261,11 @@
+     return x;
+ }
+ 
++static inline uint32_t ts_slot(uint32_t x)
++{
++    return x < STAGE_SIZE ? g_ts_slot_lut[x] : x;
++}
++
+ /* ------------------------------------------------------------ conversions */
+ 
+ static DWORD cmp_to_host(uint32_t v)
+@@ -970,15 +994,27 @@
+ 
+ void hle_d3d8_shadow_apply_states(IDirect3DDevice8 *dev)
+ {
++    static int luts_built;
+     size_t i;
+     int s;
++    const uint32_t *rs_mem, *tss_mem;
+ 
+     if (!dev || !state_ready())
+         return;
+ 
++    if (!luts_built) {
++        for (i = 0; i < sizeof g_rs_map / sizeof g_rs_map[0]; i++)
++            g_rs_map_slots[i] = g_rs_slot_lut[g_rs_map[i].xbox];
++        for (i = 0; i < sizeof g_ts_map / sizeof g_ts_map[0]; i++)
++            g_ts_map_slots[i] = g_ts_slot_lut[g_ts_map[i].xbox];
++        luts_built = 1;
++    }
++
++    rs_mem = (const uint32_t *)HLE_PTR(hle_var_D3D_g_RenderState);
+     for (i = 0; i < sizeof g_rs_map / sizeof g_rs_map[0]; i++) {
+         uint32_t x = g_rs_map[i].xbox;
+-        uint32_t v = guest_rs(x);
++        int slot = g_rs_map_slots[i];
++        uint32_t v = slot < 0 ? 0u : rs_mem[slot];
+         DWORD host_value;
+ 
+         if (g_prev_valid && g_prev_rs[x] == v)
+@@ -988,16 +1024,26 @@
+         host_SetRenderState(dev, (D3DRENDERSTATETYPE)g_rs_map[i].host, host_value);
+     }
+ 
++    tss_mem = (const uint32_t *)HLE_PTR(hle_var_D3D_g_DeferredTextureState);
+     for (s = 0; s < STAGES; s++) {
+-        uint32_t base = hle_var_D3D_g_DeferredTextureState + (uint32_t)(s * STAGE_SIZE * 4);
++        const uint32_t *st = tss_mem + (size_t)s * STAGE_SIZE;
++
++        if (g_prev_valid && memcmp(st, g_prev_tss_raw[s], sizeof g_prev_tss_raw[s]) == 0) {
++            /* The host's SetTexture rewrites COLOROP whenever a texture is
++             * bound or unbound, so COLOROP/ALPHAOP are still refreshed here. */
++            host_SetTextureStageState(dev, (DWORD)s, D3DTSS_COLOROP,
++                                      textureop_to_host(st[g_ts_colorop_slot]));
++            host_SetTextureStageState(dev, (DWORD)s, D3DTSS_ALPHAOP,
++                                      textureop_to_host(st[g_ts_alphaop_slot]));
++            continue;
++        }
++        memcpy(g_prev_tss_raw[s], st, sizeof g_prev_tss_raw[s]);
+ 
+         for (i = 0; i < sizeof g_ts_map / sizeof g_ts_map[0]; i++) {
+             uint32_t x = g_ts_map[i].xbox;
+-            uint32_t v = HLE_MEM32(base + 4 * ts_slot(x));
++            uint32_t v = st[g_ts_map_slots[i]];
+             DWORD host_value;
+ 
+-            /* The host's SetTexture rewrites COLOROP whenever a texture is
+-             * bound or unbound, so the operations are set on every draw. */
+             if (g_prev_valid && g_prev_tss[s][x] == v && g_ts_map[i].kind != TS_OP)
+                 continue;
+             g_prev_tss[s][x] = v;

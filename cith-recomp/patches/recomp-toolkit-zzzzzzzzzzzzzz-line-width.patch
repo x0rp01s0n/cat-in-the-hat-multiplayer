@@ -1,0 +1,118 @@
+diff --git a/src/d3d/rhi.h b/src/d3d/rhi.h
+--- a/src/d3d/rhi.h
++++ b/src/d3d/rhi.h
+@@ -233,6 +233,9 @@
+     int32_t  depth_bias;
+     float    depth_bias_clamp, slope_scaled_depth_bias;
+     uint32_t depth_clip, scissor, multisample, antialiased_lines;
++    /* Line width in render-target pixels; 0 is 1. A backend without wide
++     * lines draws them one pixel wide. */
++    float    line_width;
+ } RhiRasterDesc;
+ 
+ typedef struct {
+diff --git a/src/d3d/d3d8_internal.h b/src/d3d/d3d8_internal.h
+--- a/src/d3d/d3d8_internal.h
++++ b/src/d3d/d3d8_internal.h
+@@ -125,6 +125,7 @@
+ /* d3d8_device.c: the host size of a screen-sized colour render target, drawn
+  * at the scene's supersampling; FALSE for any other size. */
+ BOOL d3d8_scene_target_size(UINT w, UINT h, UINT *host_w, UINT *host_h);
++float d3d8_line_width_scale(void);
+ 
+ /* A cube texture's shape, for frame capture. TRUE only for a cube, so this
+  * doubles as the type test against d3d8_texture_info. */
+diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -339,6 +339,15 @@
+     return (float)g_device_state.height / (float)g_device_state.present_height;
+ }
+ 
++/* Host pixels per guest pixel down the current target. The NV2A draws a line
++ * one guest pixel wide; above RECOMP_RES_SCALE 1 the host line must be as
++ * wide to cover the same part of the picture. */
++float d3d8_line_width_scale(void)
++{
++    float s = rt_scale_y();
++    return s > 1.0f ? s : 1.0f;
++}
++
+ /* Whether a colour render-target texture of w x h is drawn at the scene's
+  * supersampling, and the host size it gets: one exactly the title's screen,
+  * while the scene is rendered larger than that (RECOMP_RES_SCALE). A title
+diff --git a/src/d3d/d3d8_states.c b/src/d3d/d3d8_states.c
+--- a/src/d3d/d3d8_states.c
++++ b/src/d3d/d3d8_states.c
+@@ -260,11 +260,14 @@
+ static void update_rasterizer_state(const DWORD *rs, BOOL scissor)
+ {
+     DWORD hash = hash_raster_states(rs, scissor);
++    float line_width = d3d8_line_width_scale();
++    static float last_line_width;
+     RhiRasterDesc rd;
+     int i, slot;
+ 
+-    if (hash == g_last_raster_hash && g_raster_state) return;
++    if (hash == g_last_raster_hash && line_width == last_line_width && g_raster_state) return;
+     g_last_raster_hash = hash;
++    last_line_width = line_width;
+ 
+     memset(&rd, 0, sizeof(rd));
+ 
+@@ -290,6 +293,7 @@
+     rd.scissor = scissor ? 1 : 0;
+     rd.multisample = 0;
+     rd.antialiased_lines = 0;
++    rd.line_width = line_width;
+ 
+     for (i = 0; i < g_raster_cache_count; i++) {
+         if (memcmp(&g_raster_cache[i].desc, &rd, sizeof rd) == 0) {
+diff --git a/src/d3d/rhi_vulkan.c b/src/d3d/rhi_vulkan.c
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -215,6 +215,7 @@
+     VkFormat    color, depth;
+     uint32_t    samples;
+     uint32_t    topo_class;
++    float       line_width;         /* 0: one pixel */
+ } PipeKey;
+ 
+ typedef struct {
+@@ -242,6 +243,7 @@
+     VmaAllocator             vma;
+     VkFormat                 depth24;       /* D24S8, or D32S8 where there is none */
+     int feat_depth_clamp, feat_fill, feat_bias_clamp, feat_aniso, feat_border, feat_lod_bias;
++    int feat_wide_lines;
+     int feat_query_reset, feat_precise;
+     int                      validation;
+ 
+@@ -1407,6 +1409,7 @@
+     }
+     f2.features.fillModeNonSolid = V.feat_fill = have.features.fillModeNonSolid;
+     f2.features.depthClamp = V.feat_depth_clamp = have.features.depthClamp;
++    f2.features.wideLines = V.feat_wide_lines = have.features.wideLines;
+     f2.features.depthBiasClamp = V.feat_bias_clamp = have.features.depthBiasClamp;
+     f2.features.samplerAnisotropy = V.feat_aniso = have.features.samplerAnisotropy;
+     /* Visibility tests (rhi_occlusion_*): the NV2A counts every sample that
+@@ -3623,7 +3626,7 @@
+     rs.polygonMode = key->fill == RHI_FILL_WIREFRAME && V.feat_fill ? VK_POLYGON_MODE_LINE
+                                                                     : VK_POLYGON_MODE_FILL;
+     rs.depthClampEnable = key->depth_clamp && V.feat_depth_clamp;
+-    rs.lineWidth = 1.0f;
++    rs.lineWidth = key->line_width > 1.0f ? key->line_width : 1.0f;
+     ms.rasterizationSamples = (VkSampleCountFlagBits)(key->samples ? key->samples : 1);
+     ms.pSampleMask = &p->key.sample_mask;
+     ms.alphaToCoverageEnable = key->blend.alpha_to_coverage ? VK_TRUE : VK_FALSE;
+@@ -3687,6 +3690,11 @@
+     k.samples = V.rt_color ? V.rt_color->image->desc.samples
+                            : V.rt_depth ? V.rt_depth->image->desc.samples : 1;
+     k.topo_class = topo_class(V.topology);
++    /* Lines, and wireframe edges, as wide as the rasterizer state asks. */
++    if ((k.topo_class == 1 || k.fill == RHI_FILL_WIREFRAME) && V.feat_wide_lines &&
++        r->line_width > 1.0f)
++        k.line_width = r->line_width < V.props.limits.lineWidthRange[1]
++                     ? r->line_width : V.props.limits.lineWidthRange[1];
+     if (!k.color)
+         memset(&k.blend, 0, sizeof k.blend);
+     if (V.npipes * 10 >= V.pipe_cap * 7 && !pipes_grow())

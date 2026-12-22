@@ -1,0 +1,244 @@
+--- a/src/config/recomp_config.c
++++ b/src/config/recomp_config.c
+@@ -364,8 +364,8 @@
+     if (!s)
+         return;
+     memset(s, 0, sizeof *s);
+-    s->resolution_scale  = 1;
+-    s->widescreen        = 0;
++    s->resolution_scale  = 1080;
++    s->widescreen        = 1;
+     s->hor_plus          = RECOMP_HOR_PLUS_AUTO;
+     s->hor_plus_register = RECOMP_REGISTER_AUTO;
+     snprintf(s->widescreen_2d, sizeof s->widescreen_2d, "auto");
+@@ -419,8 +419,13 @@
+ 
+         if (language)
+             snprintf(s->language, sizeof s->language, "%s", console_languages[language]);
+-        if ((v = from_table("resolution_scale")) != NULL)
+-            s->resolution_scale = clamp_int(atoi(v), 1, 8);
++        if ((v = from_table("resolution_scale")) != NULL) {
++            int raw = atoi(v);
++            if (raw == 480 || raw == 720 || raw == 1080 || raw == 1440 || raw == 2160 || raw == 4096)
++                s->resolution_scale = raw;
++            else
++                s->resolution_scale = clamp_int(raw, 1, 8);
++        }
+         if ((v = from_table("widescreen")) != NULL)
+             s->widescreen = !off_word(v);
+         /* A number is an override and is kept as one; "auto", like no
+@@ -1069,7 +1074,7 @@
+ void recomp_widescreen_resolve(RecompWidescreen *out)
+ {
+     recomp_widescreen_resolve_from(
+-        recomp_config_bool("RECOMP_WIDESCREEN", "widescreen", 0),
++        recomp_config_bool("RECOMP_WIDESCREEN", "widescreen", 1),
+         recomp_config_lookup("RECOMP_HOR_PLUS", "hor_plus"),
+         recomp_config_lookup("RECOMP_HOR_PLUS_REG", "hor_plus_register"),
+         g_wide_mode, g_wide_register, out);
+@@ -1083,5 +1088,5 @@
+ int recomp_widescreen_guest_flag(void)
+ {
+     return recomp_widescreen_guest_flag_from(
+-        recomp_config_bool("RECOMP_WIDESCREEN", "widescreen", 0), g_wide_mode);
++        recomp_config_bool("RECOMP_WIDESCREEN", "widescreen", 1), g_wide_mode);
+ }
+--- a/src/d3d/d3d8_display.h
++++ b/src/d3d/d3d8_display.h
+@@ -26,6 +26,7 @@
+  */
+ typedef struct D3D8DisplayPolicy {
+     UINT scale;
++    UINT preset; /* 0 = legacy integer scale; else 480/720/1080/1440/2160/4096 */
+     /* RECOMP_WIDESCREEN: the console is 16:9, and the title's frame is
+      * therefore anamorphic -- authored squeezed, to be stretched back out
+      * by the display. Only true of a title with a 16:9 mode of its own,
+--- a/src/d3d/d3d8_display.c
++++ b/src/d3d/d3d8_display.c
+@@ -36,17 +36,25 @@
+ 
+         g_policy_read = 1;
+         g_policy.scale = 1;
++        g_policy.preset = 1080;
+ 
+         if (v && *v) {
+             char *endp = NULL;
+             n = strtol(v, &endp, 10);
+-            if (endp == v || (endp && *endp) || n < 1 || n > D3D8_DISPLAY_MAX_SCALE) {
+-                fprintf(stderr, "D3D8 display: RECOMP_RES_SCALE=%s is not a whole "
+-                        "number from 1 to %d; rendering at the guest's own size\n",
++            if (endp != v && (!endp || !*endp) &&
++                (n == 480 || n == 720 || n == 1080 || n == 1440 || n == 2160 || n == 4096)) {
++                g_policy.preset = (UINT)n;
++                g_policy.scale = 1;
++            } else if (endp != v && (!endp || !*endp) && n >= 1 && n <= D3D8_DISPLAY_MAX_SCALE) {
++                g_policy.preset = 0;
++                g_policy.scale = (UINT)n;
++            } else {
++                fprintf(stderr, "D3D8 display: RECOMP_RES_SCALE=%s is not a valid "
++                        "resolution preset or scale (1..%d); using Full HD (1080)\n",
+                         v, D3D8_DISPLAY_MAX_SCALE);
+-                n = 1;
++                g_policy.preset = 1080;
++                g_policy.scale = 1;
+             }
+-            g_policy.scale = (UINT)n;
+         }
+ 
+         g_policy.anisotropy = 1;
+@@ -65,7 +73,7 @@
+         if (g_policy.scale > 1)
+             fprintf(stderr, "D3D8 display: supersampling %ux, box filtered at present\n",
+                     g_policy.scale);
+-        g_policy.widescreen = recomp_config_bool("RECOMP_WIDESCREEN", "widescreen", 0);
++        g_policy.widescreen = recomp_config_bool("RECOMP_WIDESCREEN", "widescreen", 1);
+ 
+         v = recomp_config_lookup("RECOMP_WIDESCREEN_2D", "widescreen_2d");
+         /* auto -- what a new settings file says -- is the title's own
+@@ -187,9 +195,23 @@
+                              UINT *scene_w, UINT *scene_h)
+ {
+     const D3D8DisplayPolicy *p = d3d8_display_policy();
++    UINT w = guest_w * p->scale;
++    UINT h = guest_h * p->scale;
+ 
+-    if (scene_w) *scene_w = guest_w * p->scale;
+-    if (scene_h) *scene_h = guest_h * p->scale;
++    /* Always preserve the guest's 4:3 anamorphic aspect ratio on the internal
++     * scene target so two_d_squeeze (k = w*9 / (h*16) = 0.75), 4:3 videos,
++     * and Hor+ 16:9 presentation all remain distortion-free at every preset. */
++    if (p->preset) {
++        if (p->preset == 4096) {
++            w = 3072;
++            h = 2304;
++        } else {
++            h = p->preset;
++            w = (h * 4u) / 3u;
++        }
++    }
++    if (scene_w) *scene_w = w;
++    if (scene_h) *scene_h = h;
+ }
+ 
+ void d3d8_display_output_shape(UINT scene_w, UINT scene_h,
+--- a/src/host/host.h
++++ b/src/host/host.h
+@@ -82,6 +82,8 @@
+     void (*on_left_click)(void *user, float x, float y, int width, int height);
+     /* Live left-button press/drag/release state for free-cursor sliders. */
+     void (*on_left_drag)(void *user, int down, float x, float y, int width, int height);
++    /* Vertical mouse wheel notches (>0 scroll up, <0 scroll down) for menus. */
++    void (*on_mouse_wheel)(void *user, int delta);
+     void *user;
+ } host_window_callbacks;
+ 
+--- a/src/host/host_sdl.c
++++ b/src/host/host_sdl.c
+@@ -405,6 +405,8 @@
+     SDL_SetAtomicInt(&w->focus, 0);
+     SDL_SetAtomicInt(&w->fullscreen, 0);
+     SDL_ShowWindow(w->sdl);
++    if (!background && (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_INPUT_FOCUS))
++        SDL_SetAtomicInt(&w->focus, 1);
+     if (background) {
+ #ifdef __APPLE__
+         host_mac_order_back(SDL_GetPointerProperty(SDL_GetWindowProperties(w->sdl),
+@@ -575,6 +577,8 @@
+         return;
+     }
+     SDL_SetAtomicInt(&w->fullscreen, on);
++    if (!w->background && (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_INPUT_FOCUS))
++        SDL_SetAtomicInt(&w->focus, 1);
+     fprintf(stderr, on ? "[HOST] fullscreen (Option+Enter for a window)\n" : "[HOST] windowed\n");
+     if (w->cb.on_fullscreen)
+         w->cb.on_fullscreen(w->cb.user, on);
+@@ -780,6 +784,14 @@
+                 w->cb.on_mouse_button(w->cb.user, e->button.button, e->button.down ? 1 : 0);
+         }
+         break;
++    case SDL_EVENT_MOUSE_WHEEL:
++        if (e->wheel.windowID == w->id && w->cb.on_mouse_wheel &&
++            SDL_GetAtomicInt(&w->focus) && !SDL_GetWindowRelativeMouseMode(w->sdl)) {
++            int delta = e->wheel.y > 0.0f ? 1 : (e->wheel.y < 0.0f ? -1 : 0);
++            if (delta)
++                w->cb.on_mouse_wheel(w->cb.user, delta);
++        }
++        break;
+     case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+     case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+         /* Also what the green button and the system's own fullscreen
+@@ -789,6 +801,8 @@
+ 
+             if (SDL_GetAtomicInt(&w->fullscreen) != on) {
+                 SDL_SetAtomicInt(&w->fullscreen, on);
++    if (!w->background && (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_INPUT_FOCUS))
++        SDL_SetAtomicInt(&w->focus, 1);
+                 if (w->cb.on_fullscreen)
+                     w->cb.on_fullscreen(w->cb.user, on);
+             }
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -339,6 +339,7 @@
+     float x, y;
+     int width, height;
+ } g_menu_drag;
++static int g_menu_wheel;
+ 
+ void recomp_menu_click_active(uint32_t menu_cookie)
+ {
+@@ -347,6 +348,7 @@
+     AcquireSRWLockExclusive(&g_menu_click_lock);
+     if (!menu_cookie || menu_cookie != g_menu_cookie || now > g_menu_active_until) {
+         g_menu_click.width = 0;
++        g_menu_wheel = 0;
+         if (!menu_cookie || menu_cookie != g_menu_cookie)
+             g_menu_drag.down = 0;
+     }
+@@ -355,6 +357,28 @@
+     ReleaseSRWLockExclusive(&g_menu_click_lock);
+ }
+ 
++static void shadow_mouse_wheel(void *user, int delta)
++{
++    uint64_t now = GetTickCount64();
++    (void)user;
++    if (!delta)
++        return;
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    if (g_menu_cookie && now <= g_menu_active_until)
++        g_menu_wheel += delta;
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++}
++
++int recomp_menu_take_wheel(void)
++{
++    int delta;
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    delta = g_menu_wheel;
++    g_menu_wheel = 0;
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++    return delta;
++}
++
+ static void shadow_left_drag(void *user, int down, float x, float y, int width, int height)
+ {
+     (void)user;
+@@ -646,6 +670,10 @@
+                              area.right - area.left, area.bottom - area.top);
+     } else if (msg == WM_LBUTTONUP) {
+         shadow_left_drag(NULL, 0, 0, 0, 0, 0);
++    } else if (msg == WM_MOUSEWHEEL && GetFocus() == hwnd && !shadow_mouse_look()) {
++        int delta = (short)HIWORD(wp);
++        if (delta != 0)
++            shadow_mouse_wheel(NULL, delta > 0 ? 1 : -1);
+     }
+     if (shadow_mouse_button(hwnd, msg, wp))
+         return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP ? TRUE : 0;
+@@ -1012,6 +1040,7 @@
+     cb.on_mouse_button = shadow_host_mouse_button;
+     cb.on_left_click = shadow_left_click;
+     cb.on_left_drag = shadow_left_drag;
++    cb.on_mouse_wheel = shadow_mouse_wheel;
+     /* The title's own name, out of its XBE certificate (UTF-8). */
+     g_shadow_host = host_window_open((int)width, (int)height, xbox_XbeTitleName(), &cb);
+     if (!g_shadow_host) {

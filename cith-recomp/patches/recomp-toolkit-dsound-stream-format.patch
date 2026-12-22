@@ -1,0 +1,162 @@
+diff --git a/src/hle/hle_dsound_stream.c b/src/hle/hle_dsound_stream.c
+index d0c3af9..0125bd5 100644
+--- a/src/hle/hle_dsound_stream.c
++++ b/src/hle/hle_dsound_stream.c
+@@ -12,9 +12,9 @@
+  * replaced too.
+  *
+  * Same treatment as the buffers. The stream's format comes from the
+- * DSSTREAMDESC at creation; each packet the title submits is queued and marked
+- * pending; the queue plays on the host clock, decoded (PCM or Xbox ADPCM) and
+- * fed to XAudio2 a little ahead of that clock; and a packet the clock has
++ * DSSTREAMDESC at creation or a later SetFormat; each packet the title submits
++ * is queued and marked pending; the queue plays on the host clock, decoded
++ * (PCM or Xbox ADPCM) and fed to the host a little ahead of that clock. A packet the clock has
+  * passed is completed the way the console would: status XMEDIAPACKET_STATUS_
+  * SUCCESS, its completed size, and then the stream's completion callback or
+  * the packet's event. That completion is what makes the title submit the next
+@@ -769,6 +769,28 @@ static void forget_stream(Stream *s)
+     memset(s, 0, sizeof *s);
+ }
+ 
++static int set_stream_format(Stream *s, uint32_t wfx)
++{
++    uint32_t format = HLE_MEM32(wfx), rate = HLE_MEM32(wfx + 4u);
++    uint32_t block = HLE_MEM32(wfx + 12u);
++    uint32_t tag = format & 0xFFFFu, channels = format >> 16;
++    uint32_t align = block & 0xFFFFu, bits = block >> 16;
++
++    if (s->tag == tag && s->channels == channels && s->rate == rate &&
++        s->align == align && s->bits == bits)
++        return 0;
++    s->tag = tag;
++    s->channels = channels;
++    s->rate = rate;
++    s->align = align;
++    s->bits = bits;
++    s->output = channels >= 1u && channels <= 2u &&
++                rate >= 1000u && rate <= 200000u &&
++                ((tag == TAG_PCM && (bits == 8u || bits == 16u)) ||
++                 (tag == TAG_ADPCM && bits == 4u));
++    return 1;
++}
++
+ /* Record a stream the title just created, from its DSSTREAMDESC:
+  *   +0 dwFlags  +4 dwMaxAttachedPackets  +8 lpwfxFormat  +C lpMixBins
+  *   +10 lpfnCallback  +14 lpvContext
+@@ -846,20 +868,12 @@ static void record_stream(uint32_t iface, uint32_t desc)
+     }
+     s->iface       = iface;
+     s->active_ms   = now_ms();
+-    s->tag         = HLE_MEM32(wfx) & 0xFFFFu;
+-    s->channels    = HLE_MEM32(wfx) >> 16;
+-    s->rate        = HLE_MEM32(wfx + 4u);
+-    s->align       = HLE_MEM32(wfx + 12u) & 0xFFFFu;
+-    s->bits        = HLE_MEM32(wfx + 12u) >> 16;
++    set_stream_format(s, wfx);
+     s->max_packets = max_packets && max_packets < MAX_PACKETS ? max_packets : MAX_PACKETS;
+     s->callback    = callback;
+     s->context     = context;
+     /* Whether it is 3D and the mix bins it starts with (hle_dsound_3d.c). */
+     hle_ds3d_created(iface, HLE_MEM32(desc), HLE_MEM32(desc + 0xCu));
+-    s->output = s->channels >= 1u && s->channels <= 2u &&
+-                s->rate >= 1000u && s->rate <= 200000u &&
+-                ((s->tag == TAG_PCM && (s->bits == 8u || s->bits == 16u)) ||
+-                 (s->tag == TAG_ADPCM && s->bits == 4u));
+     if (said < 24 || stream_log()) {
+         said++;
+         if (stream_log())
+@@ -874,6 +888,7 @@ static void record_stream(uint32_t iface, uint32_t desc)
+ 
+ HLE_ORIGINAL(DirectSoundCreateStream);
+ HLE_ORIGINAL(CDirectSound_CreateSoundStream);
++HLE_ORIGINAL(CDirectSoundStream_SetFormat);
+ HLE_ORIGINAL(CDirectSoundStream_SetVolume);
+ HLE_ORIGINAL(CDirectSoundStream_Release);
+ 
+@@ -999,37 +1014,62 @@ HLE_EXPORT(CDirectSoundStream_Process)
+ 
+ /* Every pending packet comes back flushed, and the clock moves to the end of
+  * the data. */
++static void flush_packets(Stream *s)
++{
++    Packet flushed[MAX_PACKETS];
++    int n = 0, i;
++
++    while (s->count > 0) {
++        flushed[n++] = s->packets[s->head];
++        s->head = (s->head + 1) % MAX_PACKETS;
++        s->count--;
++    }
++    s->last_event = "flush";
++    s->consumed_base = s->queued;
++    s->resumed_ms = 0u;
++    s->sent = s->queued;
++    reset_voice(s);
++    /* A new host voice measures from the next packet, not the old queue. */
++    s->play_origin = s->sent;
++    s->play_anchored = 0;
++    for (i = 0; i < n; i++)
++        complete(s, &flushed[i], XMP_STATUS_FLUSHED, 0u);
++}
++
+ static void flush_stream(uint32_t object)
+ {
+-    uint64_t now = now_ms();
+     Stream *s;
++    lock();
++    s = find_by_object(object);
++    if (s)
++        flush_packets(s);
++    unlock();
++}
+ 
++/* XACT creates its streams with a default format, then sets the wave bank
++ * entry's actual format before Process. Keep the host format and packet clock
++ * in step with the guest format that the original method accepted. */
++HLE_EXPORT(CDirectSoundStream_SetFormat)
++{
++    uint32_t object = HLE_ARG(0), wfx = HLE_ARG(1), result;
++    Stream *s;
++
++    if (!hle_original_CDirectSoundStream_SetFormat)
++        HLE_RETURN(HR_E_FAIL);
++    HLE_CALL_ORIGINAL(CDirectSoundStream_SetFormat);
++    result = g_eax;
++    if ((int32_t)result < 0 || !wfx || !guest_readable(wfx, 16u))
++        HLE_RETURN(result);
+     lock();
+     s = find_by_object(object);
+-    if (s) {
+-        Packet flushed[MAX_PACKETS];
+-        int n = 0, i;
+-        while (s->count > 0) {
+-            flushed[n++] = s->packets[s->head];
+-            s->head = (s->head + 1) % MAX_PACKETS;
+-            s->count--;
+-        }
+-        s->last_event = "flush";
+-        s->consumed_base = s->queued;
+-        s->resumed_ms = 0u;
+-        s->sent = s->queued;
+-        reset_voice(s);
+-        /* The next voice starts here. Left at its old value, the first play
+-         * position read after the next packet would put the clock back by
+-         * everything played before the flush, unless a resume (refeed)
+-         * happened to reset it first, as it does in Max Payne. */
+-        s->play_origin = s->sent;
+-        s->play_anchored = 0;
+-        for (i = 0; i < n; i++)
+-            complete(s, &flushed[i], XMP_STATUS_FLUSHED, 0u);
+-        (void)now;
++    if (s && set_stream_format(s, wfx)) {
++        if (stream_log())
++            fprintf(stderr, "[DSOUND] stream %08X: SetFormat tag %04X %u ch %u Hz %u bit align %u (%d packets)\n",
++                    s->iface, s->tag, s->channels, s->rate, s->bits, s->align, s->count);
++        flush_packets(s);
+     }
+     unlock();
++    HLE_RETURN(result);
+ }
+ 
+ /* HRESULT CDirectSoundStream::Flush(this) */

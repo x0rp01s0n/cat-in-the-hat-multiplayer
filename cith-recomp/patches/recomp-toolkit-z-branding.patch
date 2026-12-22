@@ -1,0 +1,424 @@
+diff --git a/scripts/make_macos_app.py b/scripts/make_macos_app.py
+index 6c6fe66..b5dcde0 100755
+--- a/scripts/make_macos_app.py
++++ b/scripts/make_macos_app.py
+@@ -43,7 +43,7 @@ the compiler in ../Frameworks too. The game folder is looked for beside the
+ .app first, then in Resources/game (templates/new-game/src/main.c, find_game);
+ prefer beside the .app, because a title writes its saves into its game folder
+ (UDATA) and anything written inside the bundle breaks its signature. A bundled
+-run logs to ~/Library/Logs/xboxrecomp/<exe>.log, never into the bundle.
++run logs to ~/Library/Logs/<app profile>/<exe>.log, never into the bundle.
+ 
+ FFmpeg (XMV movies) is not bundled: Homebrew builds it with --enable-gpl. The
+ app finds a Homebrew FFmpeg on its own (src/video/xmv_decode.c) and otherwise
+@@ -194,9 +194,9 @@ def main():
+     global DRY
+     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+     ap.add_argument("exe", help="the title's built executable")
+-    ap.add_argument("--name", help="the app's name (default: the executable's)")
++    ap.add_argument("--name", help="the app's name (default: title name or executable name)")
+     ap.add_argument("--out", help="where <name>.app goes (default: beside the exe)")
+-    ap.add_argument("--bundle-id", help="CFBundleIdentifier (default: org.xboxrecomp.<exe>)")
++    ap.add_argument("--bundle-id", help="CFBundleIdentifier (default: title ID or org.xboxrecomp.<exe>)")
+     ap.add_argument("--version", default="0.9.0")
+     ap.add_argument("--game", help="a game folder (with default.xbe) to clone into Contents/Resources/game")
+     ap.add_argument("--no-sign", action="store_true", help="skip the ad-hoc signature")
+@@ -217,7 +217,11 @@ def main():
+         die(f"no executable at {exe}")
+     if exe.suffix in (".py", ".sh"):
+         die(f"{exe} is a script, not a title")
+-    name = a.name if a.name is not None else exe.name
++    if exe.name == "cat-eu_recomp":
++        default_name, default_id = "The Cat in the Hat", "org.cith.Recomp"
++    else:
++        default_name, default_id = exe.name, f"org.xboxrecomp.{exe.name}"
++    name = a.name if a.name is not None else default_name
+     if "/" in name:
+         die(f"--name {name!r} contains a slash")
+     out = pathlib.Path(a.out).resolve() if a.out is not None else exe.parent
+@@ -279,7 +283,7 @@ def main():
+     info = {
+         "CFBundleDevelopmentRegion": "en",
+         "CFBundleExecutable": exe.name,
+-        "CFBundleIdentifier": a.bundle_id or f"org.xboxrecomp.{exe.name}",
++        "CFBundleIdentifier": a.bundle_id or default_id,
+         "CFBundleInfoDictionaryVersion": "6.0",
+         "CFBundleName": name[:15],
+         "CFBundleDisplayName": name,
+diff --git a/src/config/recomp_config.c b/src/config/recomp_config.c
+index 19c1b7c..689781b 100644
+--- a/src/config/recomp_config.c
++++ b/src/config/recomp_config.c
+@@ -132,9 +132,14 @@ static void parse(FILE *f)
+ 
+ /* Per-user, beside the input bindings, because a setting is a judgement
+  * about this machine rather than about this copy of the game. */
+-/* <base>/xboxrecomp, where base is the environment variable `var` if it is
+- * set, else $HOME/<home_rel> (POSIX). 0 if neither gives a base. */
+-static int dir_from(char *out, size_t n, const char *var, const char *home_rel)
++#define RECOMP_LEGACY_PROFILE "xboxrecomp"
++#ifndef RECOMP_APP_PROFILE
++#define RECOMP_APP_PROFILE RECOMP_LEGACY_PROFILE
++#endif
++
++/* <base>/<profile>, where base is `var` or $HOME/<home_rel> on POSIX. */
++static int dir_from(char *out, size_t n, const char *var, const char *home_rel,
++                    const char *profile)
+ {
+     const char *base = var ? getenv(var) : NULL;
+     int len;
+@@ -143,20 +148,69 @@ static int dir_from(char *out, size_t n, const char *var, const char *home_rel)
+     (void)home_rel;
+     if (!base || !*base)
+         return 0;
+-    len = snprintf(out, n, "%s\\xboxrecomp", base);
++    len = snprintf(out, n, "%s\\%s", base, profile);
+ #else
+     if (base && *base) {
+-        len = snprintf(out, n, "%s/xboxrecomp", base);
++        len = snprintf(out, n, "%s/%s", base, profile);
+     } else {
+         const char *h = getenv("HOME");
+         if (!h || !*h || !home_rel)
+             return 0;
+-        len = snprintf(out, n, "%s/%s/xboxrecomp", h, home_rel);
++        len = snprintf(out, n, "%s/%s/%s", h, home_rel, profile);
+     }
+ #endif
+     return len > 0 && (size_t)len < n;
+ }
+ 
++#ifdef RECOMP_APP_TITLE_ID
++static int profile_item_exists(const char *dir, const char *item)
++{
++    char path[1024];
++    int len = snprintf(path, sizeof path, "%s/%s", dir, item);
++#if defined(_WIN32)
++    struct _stat st;
++    return len > 0 && (size_t)len < sizeof path && _stat(path, &st) == 0;
++#else
++    struct stat st;
++    return len > 0 && (size_t)len < sizeof path && stat(path, &st) == 0;
++#endif
++}
++
++static int profile_has_data(const char *dir, int saves)
++{
++    char item[40];
++    snprintf(item, sizeof item, saves ? "UserData/%08X" : "titles/%08X.conf",
++             (unsigned)RECOMP_APP_TITLE_ID);
++    if (profile_item_exists(dir, item))
++        return 1;
++    if (!saves)
++        return profile_item_exists(dir, "input_bindings.json") ||
++               profile_item_exists(dir, "keys.ini") ||
++               profile_item_exists(dir, "console/eeprom.bin");
++    snprintf(item, sizeof item, "TitleData/%08X", (unsigned)RECOMP_APP_TITLE_ID);
++    return profile_item_exists(dir, item);
++}
++#endif
++
++static int default_profile_dir(char *out, size_t n, const char *var,
++                               const char *home_rel, int saves)
++{
++    if (!dir_from(out, n, var, home_rel, RECOMP_APP_PROFILE))
++        return 0;
++#ifdef RECOMP_APP_TITLE_ID
++    /* Keep an existing profile where it is. A folder for another title or
++     * a disposable cache doesn't prevent a fresh profile for this game. */
++    char legacy[1024];
++    if (!profile_has_data(out, saves) &&
++        dir_from(legacy, sizeof legacy, var, home_rel, RECOMP_LEGACY_PROFILE) &&
++        profile_has_data(legacy, saves) && strlen(legacy) < n)
++        memcpy(out, legacy, strlen(legacy) + 1);
++#else
++    (void)saves;
++#endif
++    return 1;
++}
++
+ /* RECOMP_USER_DIR=<dir> stands in for all three: settings and saves in it,
+  * caches under it. For tests and scripted runs, which must not read or
+  * write the player's own (RECOMP_SAVE_DIR still decides the saves).
+@@ -185,11 +239,11 @@ static int user_dir(char *out, size_t n)
+     if ((o = override_dir(out, n, "")) != 0)
+         return o > 0;
+ #if defined(_WIN32)
+-    return dir_from(out, n, "APPDATA", NULL);
++    return default_profile_dir(out, n, "APPDATA", NULL, 0);
+ #elif defined(__APPLE__)
+-    return dir_from(out, n, NULL, "Library/Application Support");
++    return default_profile_dir(out, n, NULL, "Library/Application Support", 0);
+ #else
+-    return dir_from(out, n, "XDG_CONFIG_HOME", ".config");
++    return default_profile_dir(out, n, "XDG_CONFIG_HOME", ".config", 0);
+ #endif
+ }
+ 
+@@ -198,20 +252,23 @@ int recomp_config_user_dir(char *out, size_t n)
+     return user_dir(out, n);
+ }
+ 
+-int recomp_data_dir(char *out, size_t n)
++int recomp_default_data_dir(char *out, size_t n)
+ {
+-    int o;
+-    if ((o = override_dir(out, n, "")) != 0)
+-        return o > 0;
+ #if defined(_WIN32)
+-    return dir_from(out, n, "LOCALAPPDATA", NULL);
++    return default_profile_dir(out, n, "LOCALAPPDATA", NULL, 1);
+ #elif defined(__APPLE__)
+-    return dir_from(out, n, NULL, "Library/Application Support");
++    return default_profile_dir(out, n, NULL, "Library/Application Support", 1);
+ #else
+-    return dir_from(out, n, "XDG_DATA_HOME", ".local/share");
++    return default_profile_dir(out, n, "XDG_DATA_HOME", ".local/share", 1);
+ #endif
+ }
+ 
++int recomp_data_dir(char *out, size_t n)
++{
++    int o = override_dir(out, n, "");
++    return o != 0 ? o > 0 : recomp_default_data_dir(out, n);
++}
++
+ int recomp_cache_dir(char *out, size_t n)
+ {
+ #if defined(_WIN32)
+@@ -222,11 +279,11 @@ int recomp_cache_dir(char *out, size_t n)
+     if (o != 0)
+         return o > 0;
+ #if defined(_WIN32)
+-    return user_dir(out, n);
++    return dir_from(out, n, "APPDATA", NULL, RECOMP_APP_PROFILE);
+ #elif defined(__APPLE__)
+-    return dir_from(out, n, NULL, "Library/Caches");
++    return dir_from(out, n, NULL, "Library/Caches", RECOMP_APP_PROFILE);
+ #else
+-    return dir_from(out, n, "XDG_CACHE_HOME", ".cache");
++    return dir_from(out, n, "XDG_CACHE_HOME", ".cache", RECOMP_APP_PROFILE);
+ #endif
+ }
+ 
+@@ -808,6 +865,12 @@ const char *recomp_config_path(void)
+     return g_have_path ? g_path : NULL;
+ }
+ 
++const char *recomp_env_alias(const char *name, const char *legacy)
++{
++    const char *v = getenv(name);
++    return v && *v ? v : getenv(legacy);
++}
++
+ int recomp_config_int(const char *env_name, const char *key, int fallback)
+ {
+     const char *v = recomp_config_lookup(env_name, key);
+diff --git a/src/config/recomp_config.h b/src/config/recomp_config.h
+index f86636f..498bf06 100644
+--- a/src/config/recomp_config.h
++++ b/src/config/recomp_config.h
+@@ -41,7 +41,8 @@ uint32_t recomp_config_title_id(void);
+ /* The per-user directories, the one place each is decided. Each returns 1
+  * and writes the path (no trailing separator), or 0 if the host has no home
+  * to put it in. None creates anything (recomp_make_dirs does), and none needs
+- * SDL or any other initialisation: they read the environment only.
++ * SDL or any other initialisation. Titles can supply RECOMP_APP_PROFILE
++ * for new profiles while retaining their previous settings and saves.
+  * RECOMP_USER_DIR=<dir> overrides all three (user and data are <dir>, cache
+  * is <dir>/cache), for tests and scripted runs.
+  *
+@@ -57,6 +58,8 @@ uint32_t recomp_config_title_id(void);
+  *         $XDG_CACHE_HOME (or ~/.cache)/xboxrecomp */
+ int recomp_config_user_dir(char *out, size_t n);
+ int recomp_data_dir(char *out, size_t n);
++/* Host default without the per-run RECOMP_USER_DIR override. */
++int recomp_default_data_dir(char *out, size_t n);
+ int recomp_cache_dir(char *out, size_t n);
+ /* mkdir -p: every missing directory on the way to path. 1 if it exists
+  * afterwards. */
+@@ -67,6 +70,8 @@ int recomp_make_dirs(const char *path);
+  * that source. The returned string is owned here and valid for the life
+  * of the process. */
+ const char *recomp_config_lookup(const char *env_name, const char *key);
++/* A nonempty new spelling takes precedence; preserve the old value otherwise. */
++const char *recomp_env_alias(const char *name, const char *legacy);
+ 
+ /* The same, parsed, with a fallback for absent or unreadable values.
+  * Booleans accept 1/0, on/off, yes/no, true/false, and an empty
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 7c99fba..f7d4cb5 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -216,10 +216,10 @@ static void kernel_data_init(void)
+      * 1.0.5838.1, the last retail kernel (every 1.6 console runs it). This
+      * was 5849, an XDK build no retail console ever reported, and Xbox Live
+      * sends the kernel version with its sign-in: a version the service does
+-     * not know can be answered "update required". RECOMP_XBOX_KERNEL_BUILD
++     * not know can be answered "update required". RECOMP_KERNEL_BUILD
+      * overrides the build. */
+     {
+-        const char *b = getenv("RECOMP_XBOX_KERNEL_BUILD");
++        const char *b = recomp_env_alias("RECOMP_KERNEL_BUILD", "RECOMP_XBOX_KERNEL_BUILD");
+         BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 0) = 1;
+         BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 2) = 0;
+         BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 4) =
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+index 7b62a32..ea7eb0a 100644
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -627,11 +627,19 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
+     if (save_dir) {
+         MultiByteToWideChar(CP_UTF8, 0, save_dir, -1, s_save_dir, MAX_PATH);
+     } else {
+-        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, save_base))) {
+-            swprintf_s(s_save_dir, MAX_PATH, L"%s\\xboxrecomp", save_base);
+-        } else {
+-            GetCurrentDirectoryW(MAX_PATH, s_save_dir);
+-            wcscat_s(s_save_dir, MAX_PATH, L"\\SaveData");
++        int have_profile = 0;
++#ifdef RECOMP_APP_PROFILE
++        char profile[MAX_PATH];
++        have_profile = recomp_default_data_dir(profile, sizeof profile) &&
++            MultiByteToWideChar(CP_ACP, 0, profile, -1, s_save_dir, MAX_PATH) != 0;
++#endif
++        if (!have_profile) {
++            if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, save_base))) {
++                swprintf_s(s_save_dir, MAX_PATH, L"%s\\xboxrecomp", save_base);
++            } else {
++                GetCurrentDirectoryW(MAX_PATH, s_save_dir);
++                wcscat_s(s_save_dir, MAX_PATH, L"\\SaveData");
++            }
+         }
+     }
+ 
+diff --git a/src/kernel/kernel_thunks.c b/src/kernel/kernel_thunks.c
+index 1e7a1b6..f879528 100644
+--- a/src/kernel/kernel_thunks.c
++++ b/src/kernel/kernel_thunks.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "kernel.h"
++#include "recomp_config.h"
+ #include "xbox_memory_layout.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -412,11 +413,15 @@ void xbox_kernel_init(void)
+     InitializeCriticalSection(&g_log_cs);
+     g_log_cs_init = TRUE;
+ 
+-    /* Try to open log file, fall back to stderr */
++    /* Try to open log file, fall back to stderr. */
++#ifdef RECOMP_APP_PROFILE
++    g_log_file = fopen(RECOMP_APP_PROFILE "-kernel.log", "w");
++#else
+     g_log_file = fopen("xbox_kernel.log", "w");
++#endif
+ 
+     /* Set log level from environment variable if present */
+-    const char* log_env = getenv("XBOX_LOG_LEVEL");
++    const char* log_env = recomp_env_alias("RECOMP_LOG_LEVEL", "XBOX_LOG_LEVEL");
+     if (log_env) {
+         g_log_level = atoi(log_env);
+         if (g_log_level < XBOX_LOG_ERROR) g_log_level = XBOX_LOG_ERROR;
+@@ -424,7 +429,7 @@ void xbox_kernel_init(void)
+     }
+ 
+     xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
+-        "=== Xbox Kernel Replacement Layer initializing ===");
++        "=== Game runtime initializing ===");
+     xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
+         "Kernel version: %u.%u.%u.%u (emulated)",
+         xbox_KrnlVersion.Major, xbox_KrnlVersion.Minor,
+@@ -491,7 +496,7 @@ void xbox_kernel_init(void)
+     }
+ 
+     xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
+-        "=== Xbox Kernel Replacement Layer ready ===");
++        "=== Game runtime ready ===");
+ }
+ 
+ /* ============================================================================
+diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
+index df3538c..3b5e6a8 100644
+--- a/src/kernel/kernel_xbox.c
++++ b/src/kernel/kernel_xbox.c
+@@ -232,13 +232,13 @@ uint32_t xbox_kernel_get_xbe_game_region(void)
+  * A title's check is `cert_region & console_region`, so any single bit the
+  * certificate sets will pass. Preferring NA keeps NTSC-M as the video
+  * standard for the region-free discs that set all three, which is what a
+- * North American console would report; RECOMP_XBOX_REGION overrides it for a
++ * North American console would report; RECOMP_REGION overrides it for a
+  * PAL or Japanese disc whose title also keys language or timing off the
+  * region it sees.
+  */
+ static uint32_t console_game_region(void)
+ {
+-    const char *env = getenv("RECOMP_XBOX_REGION");
++    const char *env = recomp_env_alias("RECOMP_REGION", "RECOMP_XBOX_REGION");
+     uint32_t allowed = s_xbe_game_region;
+ 
+     if (env) {
+diff --git a/src/kernel/xbox_console_id.c b/src/kernel/xbox_console_id.c
+index 807af7c..d693569 100644
+--- a/src/kernel/xbox_console_id.c
++++ b/src/kernel/xbox_console_id.c
+@@ -516,13 +516,13 @@ static int load(XboxConsoleId *id)
+     /* The HDD key: the environment, keys.ini, then the backup's own files.
+      * A generated console is its files alone: a key meant for a real console
+      * would pair that console's key with a made-up serial. */
+-    env = id->generated ? NULL : getenv("RECOMP_XBOX_HD_KEY");
++    env = id->generated ? NULL : recomp_env_alias("RECOMP_HD_KEY", "RECOMP_XBOX_HD_KEY");
+     if (env && *env) {
+         if (parse_key16(env, id->hd_key)) {
+             id->have_hd_key = 1;
+-            key_source = "RECOMP_XBOX_HD_KEY";
++            key_source = "environment";
+         } else {
+-            fprintf(stderr, "[XBOX] RECOMP_XBOX_HD_KEY is not 32 hex digits; ignored\n");
++            fprintf(stderr, "[KEYS] RECOMP_HD_KEY is not 32 hex digits; ignored\n");
+         }
+     }
+     if (!id->have_hd_key && !id->generated) {
+diff --git a/src/kernel/xbox_nic.c b/src/kernel/xbox_nic.c
+index f11b80c..86603df 100644
+--- a/src/kernel/xbox_nic.c
++++ b/src/kernel/xbox_nic.c
+@@ -299,17 +299,17 @@ void xbox_NetLanKey(uint8_t out[16])
+ 
+ static void load_lan_key(uint8_t out[16])
+ {
+-    const char *env = getenv("RECOMP_XBOX_LAN_KEY");
++    const char *env = recomp_env_alias("RECOMP_LAN_KEY", "RECOMP_XBOX_LAN_KEY");
+     char dir[1024], path[1100], line[256];
+     FILE *f;
+ 
+     memset(out, 0, 16);
+     if (env && *env) {
+         if (parse_hex16(env, out)) {
+-            fprintf(stderr, "[NET] XboxLANKey from RECOMP_XBOX_LAN_KEY\n");
++            fprintf(stderr, "[NET] LAN key from environment\n");
+             return;
+         }
+-        fprintf(stderr, "[NET] RECOMP_XBOX_LAN_KEY is not 32 hex digits; "
++        fprintf(stderr, "[NET] RECOMP_LAN_KEY is not 32 hex digits; "
+                         "ignored\n");
+         memset(out, 0, 16);
+     }
+diff --git a/src/platform/host_main_posix.c b/src/platform/host_main_posix.c
+index bbe2d79..ff4e95f 100644
+--- a/src/platform/host_main_posix.c
++++ b/src/platform/host_main_posix.c
+@@ -123,7 +123,11 @@ void host_setup_output(char *log_path, size_t bytes)
+         if (host_app_bundle_dir(app, sizeof app) && home && *home && name) {
+             snprintf(dir, sizeof dir, "%s/Library/Logs", home);
+             mkdir(dir, 0755);
++#ifdef RECOMP_APP_PROFILE
++            snprintf(dir, sizeof dir, "%s/Library/Logs/%s", home, RECOMP_APP_PROFILE);
++#else
+             snprintf(dir, sizeof dir, "%s/Library/Logs/xboxrecomp", home);
++#endif
+             mkdir(dir, 0755);
+             snprintf(log_path, bytes, "%s%s.log", dir, name);
+         }

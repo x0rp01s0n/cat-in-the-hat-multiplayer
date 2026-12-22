@@ -1,0 +1,49 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -105,7 +105,7 @@
+         # frames there (src/launcher/launcher_sdl.c): Wayland gives a window no
+         # way to show a buffer but a GPU API, and SDL's window surface falls back
+         # to the renderer for it. macOS draws through Core Animation instead.
+-        if(UNIX AND NOT APPLE)
++        if((UNIX AND NOT APPLE) OR XBOXRECOMP_SDL_RENDER)
+             set(SDL_RENDER ON CACHE BOOL "" FORCE)
+         else()
+             set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+--- a/src/host/host_sdl.c
++++ b/src/host/host_sdl.c
+@@ -204,7 +204,8 @@
+ #endif
+     void *layer;                        /* host_window_present_target */
+     SDL_AtomicInt focus;
+     SDL_AtomicInt fullscreen;
++    int startup;
+ };
+ 
+ static host_window g_window;
+@@ -331,6 +332,18 @@
+                             SDL_WINDOW_HIGH_PIXEL_DENSITY;
+ 
+     if (g_window_open) {
++        /* A startup screen can open this window before the title needs it. */
++        if (w->startup && req->cb) {
++            w->startup = 0;
++            w->cb = *req->cb;
++            if (req->title)
++                SDL_SetWindowTitle(w->sdl, req->title);
++            SDL_SetWindowSize(w->sdl, req->width, req->height);
++            fit_to_display(w->sdl, req->width, req->height);
++            SDL_SetAtomicInt(&w->focus,
++                (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_INPUT_FOCUS) != 0);
++            report_size(w);
++        }
+         req->result = w;
+         return;
+     }
+@@ -365,6 +378,7 @@
+     }
+     w->id = SDL_GetWindowID(w->sdl);
+     w->background = background;
++    w->startup = req->cb == NULL;
+     memset(&w->cb, 0, sizeof w->cb);
+     if (req->cb)
+         w->cb = *req->cb;

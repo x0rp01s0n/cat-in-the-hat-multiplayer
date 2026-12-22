@@ -1,0 +1,44 @@
+diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -987,14 +987,12 @@
+      * Exact at the vertices; across a triangle the host interpolates it
+      * linearly in screen space, where w itself is not. See
+      * d3d8_vsh_wbuffer_on. */
+-    /* w = 0: a 2D program that leaves w unset gives a sane screen position,
+-     * and is drawn with w = 1. A vertex in the eye's own plane does not: the
+-     * program's divide by w (RCC, clamped to ~1.8e19) has blown x and y up,
+-     * and the NV2A clips it. Given w = 1 it was drawn, and XGRA's flare
+-     * triangle -- three vertices at z = 0 under a projection with w = z --
+-     * filled the screen's top-right quarter from the centre outwards, one
+-     * flat colour. Such a vertex is now dropped (all zero), so a triangle of
+-     * them has no area. */
++    /* A 2D program that leaves w unset still has a sane screen position and
++     * uses w = 1. At the eye plane, RCC instead multiplies the numerator by
++     * its signed cap (2^64). Recover that numerator and retain w = 0, so
++     * the rasterizer clips the original edges. Replacing the endpoint with
++     * (0,0,0,0) puts it on every clip plane and can pull an off-screen
++     * triangle into view. An unclamped reciprocal may instead overflow. */
+     sb_append(&sb,
+         "    /* Undo the Xbox screen-space transform */\n"
+         "    if (xboxScreenspaceEnable.x != 0) {\n"
+@@ -1004,12 +1002,15 @@
+         "        if (xboxScreenspaceEnable.y != 0 && xboxScreenspaceScale.z != 0)\n"
+         "            oPos.z = xboxW / xboxScreenspaceScale.z;\n"
+         "        if (oPos.w == 0) {\n"
+-        "            if (abs(oPos.x) > 1.0e4 || abs(oPos.y) > 1.0e4)\n"
+-        "                oPos = float4(0, 0, 0, 0);   /* through the eye: clipped */\n"
+-        "            else\n"
++        "            if (abs(oPos.x) > 1.0e4 || abs(oPos.y) > 1.0e4) {\n"
++        "                float invRcc = (asuint(xboxW) & 0x80000000u) ? -5.421011e-20 : 5.421011e-20;\n"
++        "                oPos.xyz = all(isfinite(oPos.xyz)) ? oPos.xyz * invRcc : float3(0, 0, 0);\n"
++        "            } else {\n"
+         "                oPos.w = 1;\n"
++        "            }\n"
++        "        } else {\n"
++        "            oPos.xyz *= oPos.w;\n"
+         "        }\n"
+-        "        oPos.xyz *= oPos.w;\n"
+         "    }\n\n");
+ 
+     /* Populate output structure */

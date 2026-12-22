@@ -1,0 +1,1198 @@
+diff --git a/src/d3d/d3d8_combiners.c b/src/d3d/d3d8_combiners.c
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -1668,14 +1668,14 @@
+     /* Bind the combiner pixel shader */
+     rhi_set_shader(RHI_STAGE_PIXEL, ps);
+ 
+-    /* Update the PS constant buffer with current values.
+-     *
+-     * Even though the shader structure doesn't change, the constant
+-     * values (C0, C1, fog, alpha ref) can change every frame via
+-     * render state writes. So we always re-upload. */
+-    mapped = rhi_buffer_map(g_combiner_cb, RHI_MAP_WRITE_DISCARD);
+-    if (mapped) {
+-        NV2APSConstants *cb = (NV2APSConstants *)mapped;
++    /* Update the PS constant buffer only when the values actually changed,
++     * avoiding a driver Map(WRITE_DISCARD) + Unmap on identical consecutive draws. */
++    {
++        static NV2APSConstants s_last_cb;
++        static RhiBuffer *s_last_cb_buf;
++        NV2APSConstants tmp;
++        NV2APSConstants *cb = &tmp;
++        memset(cb, 0, sizeof *cb);
+ 
+         /* Per-stage constants */
+         for (i = 0; i < NV2A_MAX_COMBINER_STAGES; i++) {
+@@ -1792,7 +1792,15 @@
+             }
+         }
+ 
+-        rhi_buffer_unmap(g_combiner_cb);
++        if (s_last_cb_buf != g_combiner_cb || memcmp(&s_last_cb, &tmp, sizeof tmp) != 0) {
++            mapped = rhi_buffer_map(g_combiner_cb, RHI_MAP_WRITE_DISCARD);
++            if (mapped) {
++                memcpy(mapped, &tmp, sizeof tmp);
++                rhi_buffer_unmap(g_combiner_cb);
++                s_last_cb = tmp;
++                s_last_cb_buf = g_combiner_cb;
++            }
++        }
+     }
+ 
+     /* Bind the constant buffer to PS slot 0 */
+diff --git a/src/d3d/d3d8_states.c b/src/d3d/d3d8_states.c
+--- a/src/d3d/d3d8_states.c
++++ b/src/d3d/d3d8_states.c
+@@ -127,17 +127,27 @@
+  * State object creation
+  * ================================================================ */
+ 
++#define STATE_CACHE_SIZE 32
++typedef struct { RhiBlendDesc desc; RhiBlendState *state; } BlendCacheEntry;
++typedef struct { RhiDepthDesc desc; RhiDepthState *state; } DepthCacheEntry;
++typedef struct { RhiRasterDesc desc; RhiRasterState *state; } RasterCacheEntry;
++
++static BlendCacheEntry  g_blend_cache[STATE_CACHE_SIZE];
++static int              g_blend_cache_count, g_blend_cache_next;
++static DepthCacheEntry  g_depth_cache[STATE_CACHE_SIZE];
++static int              g_depth_cache_count, g_depth_cache_next;
++static RasterCacheEntry g_raster_cache[STATE_CACHE_SIZE];
++static int              g_raster_cache_count, g_raster_cache_next;
++
+ static void update_blend_state(const DWORD *rs)
+ {
+     DWORD hash = hash_blend_states(rs);
+     RhiBlendDesc bd;
++    int i, slot;
+ 
+     if (hash == g_last_blend_hash && g_blend_state) return;
+     g_last_blend_hash = hash;
+ 
+-    rhi_blend_state_destroy(g_blend_state);
+-    g_blend_state = NULL;
+-
+     memset(&bd, 0, sizeof(bd));
+     bd.enable = rs[D3DRS_ALPHABLENDENABLE] ? 1 : 0;
+     bd.src = d3d8_to_rhi_blend(rs[D3DRS_SRCBLEND]);
+@@ -148,14 +158,35 @@
+     bd.op_alpha = bd.op;
+     bd.write_mask = rs[D3DRS_COLORWRITEENABLE] & 0x0F;
+ 
+-    g_blend_state = rhi_blend_state_create(&bd);
+-    if (!g_blend_state)
++    for (i = 0; i < g_blend_cache_count; i++) {
++        if (memcmp(&g_blend_cache[i].desc, &bd, sizeof bd) == 0) {
++            g_blend_state = g_blend_cache[i].state;
++            return;
++        }
++    }
++
++    RhiBlendState *created = rhi_blend_state_create(&bd);
++    if (!created) {
+         fprintf(stderr, "D3D8: CreateBlendState failed\n");
++        g_blend_state = NULL;
++        return;
++    }
++    if (g_blend_cache_count < STATE_CACHE_SIZE) {
++        slot = g_blend_cache_count++;
++    } else {
++        slot = g_blend_cache_next;
++        g_blend_cache_next = (g_blend_cache_next + 1) % STATE_CACHE_SIZE;
++        rhi_blend_state_destroy(g_blend_cache[slot].state);
++    }
++    g_blend_cache[slot].desc = bd;
++    g_blend_cache[slot].state = created;
++    g_blend_state = created;
+ }
+ 
+ static void update_depth_stencil_state(const DWORD *rs)
+ {
+     RhiDepthDesc dsd;
++    int i, slot;
+ 
+     memset(&dsd, 0, sizeof(dsd));
+     dsd.depth_enable = rs[D3DRS_ZENABLE] ? 1 : 0;
+@@ -175,14 +206,32 @@
+     /* Zeroed padding makes the complete descriptor comparable; the reference
+      * is bound separately. */
+     if (g_ds_state && memcmp(&dsd, &g_last_ds_desc, sizeof(dsd)) == 0) return;
+-    rhi_depth_state_destroy(g_ds_state);
+-    g_ds_state = NULL;
+ 
+-    g_ds_state = rhi_depth_state_create(&dsd);
+-    if (!g_ds_state)
++    for (i = 0; i < g_depth_cache_count; i++) {
++        if (memcmp(&g_depth_cache[i].desc, &dsd, sizeof dsd) == 0) {
++            g_ds_state = g_depth_cache[i].state;
++            memcpy(&g_last_ds_desc, &dsd, sizeof(dsd));
++            return;
++        }
++    }
++
++    RhiDepthState *created = rhi_depth_state_create(&dsd);
++    if (!created) {
+         fprintf(stderr, "D3D8: CreateDepthStencilState failed\n");
+-    else
+-        memcpy(&g_last_ds_desc, &dsd, sizeof(dsd));
++        g_ds_state = NULL;
++        return;
++    }
++    if (g_depth_cache_count < STATE_CACHE_SIZE) {
++        slot = g_depth_cache_count++;
++    } else {
++        slot = g_depth_cache_next;
++        g_depth_cache_next = (g_depth_cache_next + 1) % STATE_CACHE_SIZE;
++        rhi_depth_state_destroy(g_depth_cache[slot].state);
++    }
++    g_depth_cache[slot].desc = dsd;
++    g_depth_cache[slot].state = created;
++    g_ds_state = created;
++    memcpy(&g_last_ds_desc, &dsd, sizeof(dsd));
+ }
+ 
+ /* Whether depth is clamped rather than clipped (RECOMP_D3D8_DEPTH_CLAMP,
+@@ -212,13 +261,11 @@
+ {
+     DWORD hash = hash_raster_states(rs, scissor);
+     RhiRasterDesc rd;
++    int i, slot;
+ 
+     if (hash == g_last_raster_hash && g_raster_state) return;
+     g_last_raster_hash = hash;
+ 
+-    rhi_raster_state_destroy(g_raster_state);
+-    g_raster_state = NULL;
+-
+     memset(&rd, 0, sizeof(rd));
+ 
+     switch (rs[D3DRS_FILLMODE]) {
+@@ -244,9 +291,29 @@
+     rd.multisample = 0;
+     rd.antialiased_lines = 0;
+ 
+-    g_raster_state = rhi_raster_state_create(&rd);
+-    if (!g_raster_state)
++    for (i = 0; i < g_raster_cache_count; i++) {
++        if (memcmp(&g_raster_cache[i].desc, &rd, sizeof rd) == 0) {
++            g_raster_state = g_raster_cache[i].state;
++            return;
++        }
++    }
++
++    RhiRasterState *created = rhi_raster_state_create(&rd);
++    if (!created) {
+         fprintf(stderr, "D3D8: CreateRasterizerState failed\n");
++        g_raster_state = NULL;
++        return;
++    }
++    if (g_raster_cache_count < STATE_CACHE_SIZE) {
++        slot = g_raster_cache_count++;
++    } else {
++        slot = g_raster_cache_next;
++        g_raster_cache_next = (g_raster_cache_next + 1) % STATE_CACHE_SIZE;
++        rhi_raster_state_destroy(g_raster_cache[slot].state);
++    }
++    g_raster_cache[slot].desc = rd;
++    g_raster_cache[slot].state = created;
++    g_raster_state = created;
+ }
+ 
+ /* ================================================================
+@@ -432,9 +499,24 @@
+ void d3d8_states_shutdown(void)
+ {
+     int i;
+-    rhi_blend_state_destroy(g_blend_state);   g_blend_state = NULL;
+-    rhi_depth_state_destroy(g_ds_state);      g_ds_state = NULL;
+-    rhi_raster_state_destroy(g_raster_state); g_raster_state = NULL;
++    for (i = 0; i < g_blend_cache_count; i++) {
++        rhi_blend_state_destroy(g_blend_cache[i].state);
++        g_blend_cache[i].state = NULL;
++    }
++    g_blend_cache_count = g_blend_cache_next = 0;
++    for (i = 0; i < g_depth_cache_count; i++) {
++        rhi_depth_state_destroy(g_depth_cache[i].state);
++        g_depth_cache[i].state = NULL;
++    }
++    g_depth_cache_count = g_depth_cache_next = 0;
++    for (i = 0; i < g_raster_cache_count; i++) {
++        rhi_raster_state_destroy(g_raster_cache[i].state);
++        g_raster_cache[i].state = NULL;
++    }
++    g_raster_cache_count = g_raster_cache_next = 0;
++    g_blend_state = NULL;
++    g_ds_state = NULL;
++    g_raster_state = NULL;
+     for (i = 0; i < 4; i++)
+         g_sampler_states[i] = NULL;
+     sampler_cache_shutdown();
+diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -1868,6 +1868,19 @@
+     end_reg = start_reg + count;
+     if (end_reg > NV2A_VS_MAX_CONSTANTS)
+         end_reg = NV2A_VS_MAX_CONSTANTS;
++    if (end_reg <= start_reg)
++        return;
++
++    /* Hor+ (hor_plus_factor) is applied as the constants reach the host
++     * (d3d8_vsh_prepare_draw), so it can depend on where the draw goes. */
++    if (!hor_plus_all_targets()) {
++        size_t bytes = (size_t)(end_reg - start_reg) * 16u;
++        if (memcmp(g_vsh_constants.c[start_reg], data, bytes) == 0)
++            return;
++        memcpy(g_vsh_constants.c[start_reg], data, bytes);
++        g_vsh_constants_dirty = TRUE;
++        return;
++    }
+ 
+     for (int i = start_reg; i < end_reg; i++) {
+         int src_offset = (i - start_reg) * 4;
+@@ -1876,13 +1889,6 @@
+         g_vsh_constants.c[i][2] = data[src_offset + 2];
+         g_vsh_constants.c[i][3] = data[src_offset + 3];
+     }
+-
+-    /* Hor+ (hor_plus_factor) is applied as the constants reach the host
+-     * (d3d8_vsh_prepare_draw), so it can depend on where the draw goes. */
+-    if (!hor_plus_all_targets()) {
+-        g_vsh_constants_dirty = TRUE;
+-        return;
+-    }
+     hp = hor_plus_factor();
+     if (hp != 1.0f && !g_hor_plus_claimed) {
+         int reg = d3d8_vsh_hor_plus_reg();
+diff --git a/src/d3d/rhi_d3d11.c b/src/d3d/rhi_d3d11.c
+--- a/src/d3d/rhi_d3d11.c
++++ b/src/d3d/rhi_d3d11.c
+@@ -154,10 +154,60 @@
+ static ID3D11RenderTargetView *g_present_rtv;
+ static RhiView             *g_present_view;
+ 
++/* Redundant D3D11 state-bind cache: avoids forwarding identical *Set* calls
++ * into the driver on every draw. Cleared on device lifecycle / target switches
++ * and invalidated whenever a tracked COM object is destroyed. */
++static struct {
++    int valid;
++    uint32_t topology;
++    ID3D11InputLayout *il;
++    ID3D11VertexShader *vs;
++    ID3D11PixelShader *ps;
++    ID3D11BlendState *blend;
++    float blend_factor[4];
++    uint32_t blend_mask;
++    int blend_valid;
++    ID3D11DepthStencilState *depth;
++    uint32_t depth_ref;
++    int depth_valid;
++    ID3D11RasterizerState *raster;
++    int raster_valid;
++    D3D11_RECT scissor;
++    int scissor_valid;
++    ID3D11Buffer *vb[16];
++    uint32_t vb_stride[16];
++    uint32_t vb_offset[16];
++    uint8_t vb_valid[16];
++    ID3D11Buffer *ib;
++    uint32_t ib_bits;
++    uint32_t ib_offset;
++    int ib_valid;
++    ID3D11Buffer *vs_cb[14];
++    uint8_t vs_cb_valid[14];
++    ID3D11Buffer *ps_cb[14];
++    uint8_t ps_cb_valid[14];
++    ID3D11ShaderResourceView *ps_srv[16];
++    uint8_t ps_srv_valid[16];
++    ID3D11SamplerState *ps_smp[16];
++    uint8_t ps_smp_valid[16];
++} g_sc;
++
++static void d_state_cache_reset(void)
++{
++    memset(&g_sc, 0, sizeof g_sc);
++}
++
++static void d_state_cache_clear_srvs(void)
++{
++    memset(g_sc.ps_srv, 0, sizeof g_sc.ps_srv);
++    memset(g_sc.ps_srv_valid, 0, sizeof g_sc.ps_srv_valid);
++}
++
+ int rhi_d3d11_adopt(void *device, void *context)
+ {
+     g_dev = (ID3D11Device *)device;
+     g_ctx = (ID3D11DeviceContext *)context;
++    d_state_cache_reset();
+     return g_dev && g_ctx ? 0 : -1;
+ }
+ 
+@@ -357,6 +407,13 @@
+         fprintf(stderr, "D3D8: the swap chain's back buffer has no render-target view\n");
+         return -1;
+     }
++    {
++        DWORD prio = GetPriorityClass(GetCurrentProcess());
++        if (prio == BELOW_NORMAL_PRIORITY_CLASS || prio == IDLE_PRIORITY_CLASS ||
++            prio == NORMAL_PRIORITY_CLASS)
++            SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
++    }
++    d_state_cache_reset();
+     return 0;
+ }
+ 
+@@ -364,6 +421,7 @@
+ 
+ static void d_device_destroy(void)
+ {
++    d_state_cache_reset();
+     occl_release();
+     staging_release();
+     release_back_buffer_view();
+@@ -482,7 +540,17 @@
+ 
+ static void d_buffer_destroy(RhiBuffer *b)
+ {
+-    if (b->b) ID3D11Buffer_Release(b->b);
++    if (b->b) {
++        uint32_t i;
++        for (i = 0; i < 16; i++)
++            if (g_sc.vb[i] == b->b) { g_sc.vb[i] = NULL; g_sc.vb_valid[i] = 0; }
++        if (g_sc.ib == b->b) { g_sc.ib = NULL; g_sc.ib_valid = 0; }
++        for (i = 0; i < 14; i++) {
++            if (g_sc.vs_cb[i] == b->b) { g_sc.vs_cb[i] = NULL; g_sc.vs_cb_valid[i] = 0; }
++            if (g_sc.ps_cb[i] == b->b) { g_sc.ps_cb[i] = NULL; g_sc.ps_cb_valid[i] = 0; }
++        }
++        ID3D11Buffer_Release(b->b);
++    }
+     free(b);
+ }
+ 
+@@ -864,7 +932,12 @@
+ 
+ static void d_view_destroy(RhiView *v)
+ {
+-    if (v->v) ID3D11View_Release(v->v);
++    if (v->v) {
++        uint32_t i;
++        for (i = 0; i < 16; i++)
++            if ((ID3D11View *)g_sc.ps_srv[i] == v->v) { g_sc.ps_srv[i] = NULL; g_sc.ps_srv_valid[i] = 0; }
++        ID3D11View_Release(v->v);
++    }
+     free(v);
+ }
+ 
+@@ -962,7 +1035,11 @@
+ 
+ static void d_shader_destroy(RhiShader *s)
+ {
+-    if (s->sh) ID3D11DeviceChild_Release(s->sh);
++    if (s->sh) {
++        if ((ID3D11DeviceChild *)g_sc.vs == s->sh) g_sc.vs = NULL;
++        if ((ID3D11DeviceChild *)g_sc.ps == s->sh) g_sc.ps = NULL;
++        ID3D11DeviceChild_Release(s->sh);
++    }
+     if (s->blob) ID3D10Blob_Release(s->blob);
+     free(s);
+ }
+@@ -997,7 +1074,10 @@
+ 
+ static void d_vertex_layout_destroy(RhiVertexLayout *l)
+ {
+-    if (l->il) ID3D11InputLayout_Release(l->il);
++    if (l->il) {
++        if (g_sc.il == l->il) g_sc.il = NULL;
++        ID3D11InputLayout_Release(l->il);
++    }
+     free(l);
+ }
+ 
+@@ -1108,16 +1188,47 @@
+     return s;
+ }
+ 
+-static void d_blend_state_destroy(RhiBlendState *s)   { if (s->s) ID3D11BlendState_Release(s->s); free(s); }
+-static void d_depth_state_destroy(RhiDepthState *s)   { if (s->s) ID3D11DepthStencilState_Release(s->s); free(s); }
+-static void d_raster_state_destroy(RhiRasterState *s) { if (s->s) ID3D11RasterizerState_Release(s->s); free(s); }
+-static void d_sampler_destroy(RhiSampler *s)          { if (s->s) ID3D11SamplerState_Release(s->s); free(s); }
++static void d_blend_state_destroy(RhiBlendState *s)
++{
++    if (s->s) {
++        if (g_sc.blend == s->s) { g_sc.blend = NULL; g_sc.blend_valid = 0; }
++        ID3D11BlendState_Release(s->s);
++    }
++    free(s);
++}
++static void d_depth_state_destroy(RhiDepthState *s)
++{
++    if (s->s) {
++        if (g_sc.depth == s->s) { g_sc.depth = NULL; g_sc.depth_valid = 0; }
++        ID3D11DepthStencilState_Release(s->s);
++    }
++    free(s);
++}
++static void d_raster_state_destroy(RhiRasterState *s)
++{
++    if (s->s) {
++        if (g_sc.raster == s->s) { g_sc.raster = NULL; g_sc.raster_valid = 0; }
++        ID3D11RasterizerState_Release(s->s);
++    }
++    free(s);
++}
++static void d_sampler_destroy(RhiSampler *s)
++{
++    if (s->s) {
++        uint32_t i;
++        for (i = 0; i < 16; i++)
++            if (g_sc.ps_smp[i] == s->s) { g_sc.ps_smp[i] = NULL; g_sc.ps_smp_valid[i] = 0; }
++        ID3D11SamplerState_Release(s->s);
++    }
++    free(s);
++}
+ 
+ /* ---- binding and drawing ------------------------------------------------------------------------ */
+ 
+ static void d_set_render_target(RhiView *color, RhiView *depth)
+ {
+     ID3D11RenderTargetView *rtv = color ? (ID3D11RenderTargetView *)color->v : NULL;
++    d_state_cache_clear_srvs();
+     ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &rtv,
+                                            depth ? (ID3D11DepthStencilView *)depth->v : NULL);
+ }
+@@ -1166,6 +1277,7 @@
+     ID3D11RenderTargetView *rtv = (ID3D11RenderTargetView *)s->color;
+     ID3D11DepthStencilView *dsv = (ID3D11DepthStencilView *)s->depth;
+ 
++    d_state_cache_clear_srvs();
+     ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &rtv, dsv);
+     if (s->viewport_count)
+         d_set_viewports(s->viewport_count, s->viewports);
+@@ -1186,63 +1298,132 @@
+     rc.top = r->top;
+     rc.right = r->right;
+     rc.bottom = r->bottom;
++    if (g_sc.scissor_valid &&
++        g_sc.scissor.left == rc.left && g_sc.scissor.top == rc.top &&
++        g_sc.scissor.right == rc.right && g_sc.scissor.bottom == rc.bottom)
++        return;
++    g_sc.scissor = rc;
++    g_sc.scissor_valid = 1;
+     ID3D11DeviceContext_RSSetScissorRects(g_ctx, 1, &rc);
+ }
+ 
+ static void d_set_topology(uint32_t t)
+ {
++    if (g_sc.valid && g_sc.topology == t)
++        return;
++    g_sc.topology = t;
++    g_sc.valid = 1;
+     ID3D11DeviceContext_IASetPrimitiveTopology(g_ctx, (D3D11_PRIMITIVE_TOPOLOGY)t);
+ }
+ 
+ static void d_set_vertex_layout(RhiVertexLayout *l)
+ {
+-    ID3D11DeviceContext_IASetInputLayout(g_ctx, l ? l->il : NULL);
++    ID3D11InputLayout *il = l ? l->il : NULL;
++    if (g_sc.il == il && il != NULL)
++        return;
++    g_sc.il = il;
++    ID3D11DeviceContext_IASetInputLayout(g_ctx, il);
+ }
+ 
+ static void d_set_vertex_buffer(uint32_t slot, RhiBuffer *b, uint32_t stride, uint32_t offset)
+ {
+     ID3D11Buffer *nb = b ? b->b : NULL;
+     UINT st = stride, off = offset;
++    if (slot < 16 && g_sc.vb_valid[slot] &&
++        g_sc.vb[slot] == nb && g_sc.vb_stride[slot] == stride && g_sc.vb_offset[slot] == offset)
++        return;
++    if (slot < 16) {
++        g_sc.vb[slot] = nb;
++        g_sc.vb_stride[slot] = stride;
++        g_sc.vb_offset[slot] = offset;
++        g_sc.vb_valid[slot] = 1;
++    }
+     ID3D11DeviceContext_IASetVertexBuffers(g_ctx, slot, 1, &nb, &st, &off);
+ }
+ 
+ static void d_set_index_buffer(RhiBuffer *b, uint32_t bits, uint32_t offset)
+ {
+-    ID3D11DeviceContext_IASetIndexBuffer(g_ctx, b ? b->b : NULL,
+-                                         bits == 32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
++    ID3D11Buffer *nb = b ? b->b : NULL;
++    uint32_t fmt_bits = (bits == 32) ? 32u : 16u;
++    if (g_sc.ib_valid && g_sc.ib == nb && g_sc.ib_bits == fmt_bits && g_sc.ib_offset == offset)
++        return;
++    g_sc.ib = nb;
++    g_sc.ib_bits = fmt_bits;
++    g_sc.ib_offset = offset;
++    g_sc.ib_valid = 1;
++    ID3D11DeviceContext_IASetIndexBuffer(g_ctx, nb,
++                                         fmt_bits == 32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
+                                          offset);
+ }
+ 
+ static void d_set_shader(uint32_t stage, RhiShader *s)
+ {
+-    if (stage == RHI_STAGE_VERTEX)
+-        ID3D11DeviceContext_VSSetShader(g_ctx, s ? (ID3D11VertexShader *)s->sh : NULL, NULL, 0);
+-    else
+-        ID3D11DeviceContext_PSSetShader(g_ctx, s ? (ID3D11PixelShader *)s->sh : NULL, NULL, 0);
++    if (stage == RHI_STAGE_VERTEX) {
++        ID3D11VertexShader *vs = s ? (ID3D11VertexShader *)s->sh : NULL;
++        if (g_sc.vs == vs && vs != NULL)
++            return;
++        g_sc.vs = vs;
++        ID3D11DeviceContext_VSSetShader(g_ctx, vs, NULL, 0);
++    } else {
++        ID3D11PixelShader *ps = s ? (ID3D11PixelShader *)s->sh : NULL;
++        if (g_sc.ps == ps && ps != NULL)
++            return;
++        g_sc.ps = ps;
++        ID3D11DeviceContext_PSSetShader(g_ctx, ps, NULL, 0);
++    }
+ }
+ 
+ static void d_set_uniform_buffers(uint32_t stage, uint32_t slot, uint32_t n, RhiBuffer *const *b)
+ {
+     ID3D11Buffer *nb[14];
+     uint32_t i;
++    int same = 1;
+ 
+     if (n > 14) n = 14;
+-    for (i = 0; i < n; i++)
+-        nb[i] = b[i] ? b[i]->b : NULL;
+-    if (stage == RHI_STAGE_VERTEX)
++    if (stage == RHI_STAGE_VERTEX) {
++        for (i = 0; i < n; i++) {
++            nb[i] = b[i] ? b[i]->b : NULL;
++            if (slot + i >= 14 || !g_sc.vs_cb_valid[slot + i] || g_sc.vs_cb[slot + i] != nb[i])
++                same = 0;
++        }
++        if (same) return;
++        for (i = 0; i < n && slot + i < 14; i++) {
++            g_sc.vs_cb[slot + i] = nb[i];
++            g_sc.vs_cb_valid[slot + i] = 1;
++        }
+         ID3D11DeviceContext_VSSetConstantBuffers(g_ctx, slot, n, nb);
+-    else
++    } else {
++        for (i = 0; i < n; i++) {
++            nb[i] = b[i] ? b[i]->b : NULL;
++            if (slot + i >= 14 || !g_sc.ps_cb_valid[slot + i] || g_sc.ps_cb[slot + i] != nb[i])
++                same = 0;
++        }
++        if (same) return;
++        for (i = 0; i < n && slot + i < 14; i++) {
++            g_sc.ps_cb[slot + i] = nb[i];
++            g_sc.ps_cb_valid[slot + i] = 1;
++        }
+         ID3D11DeviceContext_PSSetConstantBuffers(g_ctx, slot, n, nb);
++    }
+ }
+ 
+ static void d_set_textures(uint32_t slot, uint32_t n, RhiView *const *v)
+ {
+     ID3D11ShaderResourceView *srv[16];
+     uint32_t i;
++    int same = 1;
+ 
+     if (n > 16) n = 16;
+-    for (i = 0; i < n; i++)
++    for (i = 0; i < n; i++) {
+         srv[i] = v[i] ? (ID3D11ShaderResourceView *)v[i]->v : NULL;
++        if (slot + i >= 16 || !g_sc.ps_srv_valid[slot + i] || g_sc.ps_srv[slot + i] != srv[i])
++            same = 0;
++    }
++    if (same) return;
++    for (i = 0; i < n && slot + i < 16; i++) {
++        g_sc.ps_srv[slot + i] = srv[i];
++        g_sc.ps_srv_valid[slot + i] = 1;
++    }
+     ID3D11DeviceContext_PSSetShaderResources(g_ctx, slot, n, srv);
+ }
+ 
+@@ -1250,26 +1431,56 @@
+ {
+     ID3D11SamplerState *ns[16];
+     uint32_t i;
++    int same = 1;
+ 
+     if (n > 16) n = 16;
+-    for (i = 0; i < n; i++)
++    for (i = 0; i < n; i++) {
+         ns[i] = s[i] ? s[i]->s : NULL;
++        if (slot + i >= 16 || !g_sc.ps_smp_valid[slot + i] || g_sc.ps_smp[slot + i] != ns[i])
++            same = 0;
++    }
++    if (same) return;
++    for (i = 0; i < n && slot + i < 16; i++) {
++        g_sc.ps_smp[slot + i] = ns[i];
++        g_sc.ps_smp_valid[slot + i] = 1;
++    }
+     ID3D11DeviceContext_PSSetSamplers(g_ctx, slot, n, ns);
+ }
+ 
+ static void d_set_blend_state(RhiBlendState *s, const float *factor, uint32_t mask)
+ {
+-    ID3D11DeviceContext_OMSetBlendState(g_ctx, s ? s->s : NULL, factor, mask);
++    ID3D11BlendState *bs = s ? s->s : NULL;
++    float f[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
++    if (factor) memcpy(f, factor, sizeof f);
++    if (g_sc.blend_valid && g_sc.blend == bs && g_sc.blend_mask == mask &&
++        memcmp(g_sc.blend_factor, f, sizeof f) == 0)
++        return;
++    g_sc.blend = bs;
++    memcpy(g_sc.blend_factor, f, sizeof f);
++    g_sc.blend_mask = mask;
++    g_sc.blend_valid = 1;
++    ID3D11DeviceContext_OMSetBlendState(g_ctx, bs, factor, mask);
+ }
+ 
+ static void d_set_depth_state(RhiDepthState *s, uint32_t ref)
+ {
+-    ID3D11DeviceContext_OMSetDepthStencilState(g_ctx, s ? s->s : NULL, ref);
++    ID3D11DepthStencilState *ds = s ? s->s : NULL;
++    if (g_sc.depth_valid && g_sc.depth == ds && g_sc.depth_ref == ref)
++        return;
++    g_sc.depth = ds;
++    g_sc.depth_ref = ref;
++    g_sc.depth_valid = 1;
++    ID3D11DeviceContext_OMSetDepthStencilState(g_ctx, ds, ref);
+ }
+ 
+ static void d_set_raster_state(RhiRasterState *s)
+ {
+-    ID3D11DeviceContext_RSSetState(g_ctx, s ? s->s : NULL);
++    ID3D11RasterizerState *rs = s ? s->s : NULL;
++    if (g_sc.raster_valid && g_sc.raster == rs)
++        return;
++    g_sc.raster = rs;
++    g_sc.raster_valid = 1;
++    ID3D11DeviceContext_RSSetState(g_ctx, rs);
+ }
+ 
+ static void d_draw(uint32_t n, uint32_t first)
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -6504,6 +6504,70 @@
+  * (Cxbx-Reloaded's vertex buffer conversion). Returns NULL with *failed clear
+  * when the current program packs nothing, and NULL with *failed set when the
+  * copy cannot be made; otherwise the copy, and *stride grows to match. */
++
++#define EXPAND_CACHE_SETS 256u
++#define EXPAND_CACHE_WAYS 2u
++typedef struct {
++    const void *verts;
++    UINT vertices, in_stride, out_stride;
++    int vs_slot;
++    uint64_t hash;
++    uint32_t stamp;
++    uint8_t *buf;
++    size_t cap;
++} ExpandCacheEntry;
++
++static ExpandCacheEntry g_expand_cache[EXPAND_CACHE_SETS][EXPAND_CACHE_WAYS];
++static uint32_t g_expand_cache_stamp;
++static uint8_t *g_expand_scratch;
++static size_t g_expand_scratch_cap;
++static uint16_t *g_list_scratch;
++static size_t g_list_scratch_cap;
++
++static uint8_t *expand_scratch_get(size_t bytes, int zero)
++{
++    if (bytes > g_expand_scratch_cap) {
++        size_t ncap = g_expand_scratch_cap ? g_expand_scratch_cap : 65536u;
++        while (ncap < bytes) ncap *= 2u;
++        uint8_t *grown = (uint8_t *)realloc(g_expand_scratch, ncap);
++        if (!grown) return NULL;
++        g_expand_scratch = grown;
++        g_expand_scratch_cap = ncap;
++    }
++    if (zero) memset(g_expand_scratch, 0, bytes);
++    return g_expand_scratch;
++}
++
++static uint16_t *list_scratch_get(size_t count)
++{
++    if (count > g_list_scratch_cap) {
++        size_t ncap = g_list_scratch_cap ? g_list_scratch_cap : 16384u;
++        while (ncap < count) ncap *= 2u;
++        uint16_t *grown = (uint16_t *)realloc(g_list_scratch, ncap * sizeof(uint16_t));
++        if (!grown) return NULL;
++        g_list_scratch = grown;
++        g_list_scratch_cap = ncap;
++    }
++    return g_list_scratch;
++}
++
++static uint64_t verts_sample_hash(const uint8_t *verts, size_t total)
++{
++    uint64_t h = 14695981039346656037ULL ^ (uint64_t)total;
++    if (total < 8) {
++        for (size_t i = 0; i < total; ++i) h = (h ^ verts[i]) * 1099511628211ULL;
++        return h;
++    }
++    static const uint32_t frac[5] = {0, 1, 2, 3, 4};
++    size_t span = total - 8;
++    for (int i = 0; i < 5; ++i) {
++        uint64_t w;
++        memcpy(&w, verts + (span * frac[i]) / 4, 8);
++        h = (h ^ w) * 1099511628211ULL;
++    }
++    return h;
++}
++
+ static uint8_t *shadow_expand_vertices(const void *verts, UINT vertices, UINT *stride,
+                                        uint32_t first, int *failed)
+ {
+@@ -6536,7 +6600,7 @@
+             }
+         }
+         out_stride = g_ff.out_stride;
+-        out = calloc((size_t)vertices, out_stride);
++        out = expand_scratch_get((size_t)vertices * out_stride, 1);
+         if (!out) {
+             *failed = 1;
+             return NULL;
+@@ -6582,7 +6646,7 @@
+         UINT span = g_draw_overread;
+ 
+         out_stride = (span + 3u) & ~3u;
+-        out = calloc((size_t)vertices, out_stride);
++        out = expand_scratch_get((size_t)vertices * out_stride, 1);
+         if (!out) {
+             *failed = 1;
+             return NULL;
+@@ -6625,10 +6689,68 @@
+         UINT span = g_draw_overread > in_stride ? g_draw_overread : in_stride;
+         out_stride = shift + ((span + 3u) & ~3u);
+     }
+-    out = calloc((size_t)vertices, out_stride);
+-    if (!out) {
+-        *failed = 1;
+-        return NULL;
++    {
++        int cacheable = !g_draw_overread && vertices <= 65536u;
++        size_t out_bytes = (size_t)vertices * out_stride;
++        if (cacheable) {
++            uint64_t vhash = verts_sample_hash((const uint8_t *)verts, (size_t)vertices * in_stride);
++            vhash = (vhash ^ (uint64_t)shift) * 1099511628211ULL;
++            vhash = (vhash ^ (uint64_t)p->packed_count) * 1099511628211ULL;
++            for (k = 0; k < p->packed_count; k++) {
++                uint64_t meta = ((uint64_t)p->packed_format[k] << 40) ^ ((uint64_t)p->packed_offset[k] << 24) ^
++                                ((uint64_t)p->packed_out[k] << 8) ^ ((uint64_t)p->packed_size[k] << 1) ^
++                                (uint64_t)(p->packed_raw[k] ? 1 : 0);
++                vhash = (vhash ^ meta) * 1099511628211ULL;
++                if (!base[k]) {
++                    uint8_t cur[16] = {0};
++                    uint64_t c0, c1;
++                    packed_current(p, k, cur);
++                    memcpy(&c0, cur, 8);
++                    memcpy(&c1, cur + 8, 8);
++                    vhash = (vhash ^ c0 ^ (c1 * 3ULL)) * 1099511628211ULL;
++                } else {
++                    vhash = (vhash ^ (uint64_t)(uintptr_t)base[k] ^ ((uint64_t)sstride[k] << 32)) * 1099511628211ULL;
++                    if (base[k] != (const uint8_t *)verts) {
++                        int dup = 0;
++                        for (int j = 0; j < k; j++)
++                            if (base[j] == base[k] && sstride[j] == sstride[k]) { dup = 1; break; }
++                        if (!dup)
++                            vhash = (vhash ^ verts_sample_hash(base[k], (size_t)vertices * sstride[k])) * 1099511628211ULL;
++                    }
++                }
++            }
++            uintptr_t key = ((uintptr_t)verts >> 4) ^ ((uintptr_t)vertices * 2654435761u) ^
++                            ((uintptr_t)g_shadow_vs_slot * 40503u);
++            if (p->packed_count > 0 && base[0] && base[0] != (const uint8_t *)verts)
++                key ^= ((uintptr_t)base[0] >> 4) * 131u;
++            ExpandCacheEntry *set = g_expand_cache[key & (EXPAND_CACHE_SETS - 1u)];
++            uint32_t stamp = ++g_expand_cache_stamp;
++            for (UINT w = 0; w < EXPAND_CACHE_WAYS; w++) {
++                ExpandCacheEntry *ce = &set[w];
++                if (ce->buf && ce->verts == verts && ce->vertices == vertices && ce->in_stride == in_stride &&
++                    ce->out_stride == out_stride && ce->vs_slot == g_shadow_vs_slot && ce->hash == vhash) {
++                    ce->stamp = stamp;
++                    *stride = out_stride;
++                    return ce->buf;
++                }
++            }
++            ExpandCacheEntry *ce = &set[0];
++            if (set[1].buf == NULL || (set[0].buf != NULL && (int32_t)(set[1].stamp - set[0].stamp) < 0))
++                ce = &set[1];
++            if (out_bytes > ce->cap) {
++                uint8_t *grown = (uint8_t *)realloc(ce->buf, out_bytes);
++                if (!grown) { *failed = 1; return NULL; }
++                ce->buf = grown;
++                ce->cap = out_bytes;
++            }
++            out = ce->buf;
++            ce->verts = verts; ce->vertices = vertices; ce->in_stride = in_stride;
++            ce->out_stride = out_stride; ce->vs_slot = g_shadow_vs_slot; ce->hash = vhash;
++            ce->stamp = stamp;
++        } else {
++            out = expand_scratch_get(out_bytes, g_draw_overread ? 1 : 0);
++            if (!out) { *failed = 1; return NULL; }
++        }
+     }
+     for (v = 0; v < vertices; v++) {
+         const uint8_t *src = (const uint8_t *)verts + (size_t)v * in_stride;
+@@ -6652,9 +6774,9 @@
+             if (p->packed_format[k] == 0x16u) {      /* NORMPACKED3 */
+                 uint32_t bits;
+                 memcpy(&bits, at, sizeof bits);
+-                n[0] = (float)((int32_t)(bits << 21) >> 21) / 1023.0f;
+-                n[1] = (float)((int32_t)(bits << 10) >> 21) / 1023.0f;
+-                n[2] = (float)((int32_t)bits >> 22) / 511.0f;
++                n[0] = (float)((int32_t)(bits << 21) >> 21) * (1.0f / 1023.0f);
++                n[1] = (float)((int32_t)(bits << 10) >> 21) * (1.0f / 1023.0f);
++                n[2] = (float)((int32_t)bits >> 22) * (1.0f / 511.0f);
+                 count = 3;
+             } else if (p->packed_format[k] == 0x34u) { /* PBYTE3 */
+                 /* The UNORM rule, as PBYTE1/2/4 get from theirs: b / 255. */
+@@ -6728,7 +6850,6 @@
+     if (xpt == XPT_LINELOOP) {           /* close the loop: repeat vertex 0 */
+         loop = malloc((size_t)(count + 1) * host_stride);
+         if (!loop) {
+-            free(expanded);
+             g_draws_failed++;
+             return;
+         }
+@@ -6738,7 +6859,6 @@
+     }
+     hr = host_DrawPrimitiveUP(g_shadow, pt, prims, verts, host_stride);
+     free(loop);
+-    free(expanded);
+     if (FAILED(hr))
+         g_draws_failed++;
+     else if (from_buffer)
+@@ -6798,7 +6918,7 @@
+     switch (xpt) {
+     case XPT_TRIANGLEFAN:
+     case XPT_POLYGON:
+-        list = malloc((size_t)prims * 3 * sizeof *list);
++        list = list_scratch_get((size_t)prims * 3);
+         for (i = 0; list && i < prims; i++) {
+             list[n++] = (uint16_t)(idx[0] - min_index);
+             list[n++] = (uint16_t)(idx[i + 1] - min_index);
+@@ -6807,7 +6927,7 @@
+         pt = D3DPT_TRIANGLELIST;
+         break;
+     case XPT_QUADLIST:
+-        list = malloc((size_t)prims * 6 * sizeof *list);
++        list = list_scratch_get((size_t)prims * 6);
+         for (i = 0; list && i < prims; i++) {
+             const uint16_t *q = idx + i * 4;
+             uint16_t a = (uint16_t)(q[0] - min_index), b = (uint16_t)(q[1] - min_index);
+@@ -6819,7 +6939,7 @@
+         prims *= 2;
+         break;
+     case XPT_LINELOOP:
+-        list = malloc(((size_t)count + 1) * sizeof *list);
++        list = list_scratch_get((size_t)count + 1);
+         for (i = 0; list && i < count; i++)
+             list[i] = (uint16_t)(idx[i] - min_index);
+         if (list)
+@@ -6827,7 +6947,7 @@
+         break;
+     default:
+         if (min_index) {
+-            list = malloc((size_t)count * sizeof *list);
++            list = list_scratch_get((size_t)count);
+             for (i = 0; list && i < count; i++)
+                 list[i] = (uint16_t)(idx[i] - min_index);
+         }
+@@ -6844,15 +6964,12 @@
+                                       &failed);
+     g_draw_first = NO_FIRST_VERTEX;
+     if (failed) {
+-        free(list);
+         g_draws_failed++;
+         return;
+     }
+     hr = host_DrawIndexedPrimitiveUP(
+         g_shadow, pt, 0, vertices, prims, list ? list : idx, D3DFMT_INDEX16,
+         expanded ? expanded : verts, host_stride);
+-    free(list);
+-    free(expanded);
+     if (FAILED(hr))
+         g_draws_failed++;
+     else if (from_buffer)
+diff --git a/src/hle/hle_d3d8_texture.c b/src/hle/hle_d3d8_texture.c
+--- a/src/hle/hle_d3d8_texture.c
++++ b/src/hle/hle_d3d8_texture.c
+@@ -463,7 +463,7 @@
+             s = (s ^ p[i]) * 16777619u;
+         return s;
+     }
+-    step = words > 1024 ? words / 1024 : 1;
++    step = words > 256 ? words / 256 : 1;
+     for (i = 0, k = 0; i < words; i += step, k = (k + 1) & 3) {
+         memcpy(&w, p + (size_t)i * 8, 8);
+         h[k] = (h[k] ^ w) * 0x100000001B3ull;
+@@ -494,7 +494,7 @@
+ 
+     if (full_every < 0) {
+         const char *v = getenv("RECOMP_HLE_D3D8_TEX_FULL_EVERY");
+-        full_every = v && atoi(v) > 0 ? atoi(v) : 8;
++        full_every = v && atoi(v) > 0 ? atoi(v) : 32;
+     }
+     if (quick == e->quick && now - e->full_swap < (unsigned long)full_every)
+         return 0;
+@@ -1108,15 +1108,26 @@
+ static uint32_t palette_sum(uint32_t phys)
+ {
+     const uint8_t *p;
+-    uint32_t h = 2166136261u, i;
++    uint64_t h0 = 0xCBF29CE484222325ull, h1 = 0x84222325CBF29CE4ull;
++    uint64_t h2 = 0x9E3779B97F4A7C15ull, h3 = 0x7F4A7C159E3779B9ull;
++    uint64_t w0, w1, w2, w3;
++    uint32_t i, h;
+ 
+     if (!phys)
+         return GREY_RAMP_SUM;
+     p = (const uint8_t *)HLE_PTR(CONTIG_BASE + phys);
+-    for (i = 0; i < 1024u; i++) {
+-        h ^= p[i];
+-        h *= 16777619u;
++    for (i = 0; i < 1024u; i += 32u) {
++        memcpy(&w0, p + i, 8);
++        memcpy(&w1, p + i + 8, 8);
++        memcpy(&w2, p + i + 16, 8);
++        memcpy(&w3, p + i + 24, 8);
++        h0 = (h0 ^ w0) * 0x100000001B3ull;
++        h1 = (h1 ^ w1) * 0x100000001B3ull;
++        h2 = (h2 ^ w2) * 0x100000001B3ull;
++        h3 = (h3 ^ w3) * 0x100000001B3ull;
+     }
++    w0 = h0 ^ (h1 * 3ull) ^ (h2 * 5ull) ^ (h3 * 7ull);
++    h = (uint32_t)(w0 ^ (w0 >> 32));
+     return h ? h : 1u;
+ }
+ 
+@@ -1578,7 +1589,7 @@
+ 
+     if (full_every < 0) {
+         const char *v = getenv("RECOMP_HLE_D3D8_TEX_FULL_EVERY");
+-        full_every = v && atoi(v) > 0 ? atoi(v) : 8;
++        full_every = v && atoi(v) > 0 ? atoi(v) : 32;
+     }
+     if ((common & COMMON_TYPE_MASK) != COMMON_TYPE_TEXTURE || !(format & FORMAT_CUBEMAP) ||
+         size || !levels || !data || d3d8_format_bpp((D3DFORMAT)fmt) == 0)
+@@ -2120,16 +2131,25 @@
+ void hle_d3d8_texture_by_state(uint32_t stage, uint32_t data, uint32_t format)
+ {
+     {
++        static int s_state_hint[256];
+         uint32_t va = 0;
+-        int i;
++        uint32_t hslot;
++        int i, hi;
+ 
+         if (!hle_d3d8_shadow_device() || stage >= 4u)
+             return;
+-        for (i = 0; i < g_texture_count; i++) {
+-            texture_entry *c = &g_textures[i];
+-            if (live_texture_matches(c, data, format)) {
+-                va = c->va;
+-                break;
++        hslot = ((data >> 4) ^ (format * 2654435761u)) & 255u;
++        hi = s_state_hint[hslot];
++        if (hi >= 0 && hi < g_texture_count && live_texture_matches(&g_textures[hi], data, format)) {
++            va = g_textures[hi].va;
++        } else {
++            for (i = 0; i < g_texture_count; i++) {
++                texture_entry *c = &g_textures[i];
++                if (live_texture_matches(c, data, format)) {
++                    va = c->va;
++                    s_state_hint[hslot] = i;
++                    break;
++                }
+             }
+         }
+         /* A linear texture's size is not in its Format: the hardware keeps
+diff --git a/src/hle/hle_d3d8_vertex.c b/src/hle/hle_d3d8_vertex.c
+--- a/src/hle/hle_d3d8_vertex.c
++++ b/src/hle/hle_d3d8_vertex.c
+@@ -1334,44 +1334,62 @@
+ HLE_ORIGINAL(D3D_BlockOnResource);
+ HLE_ORIGINAL(D3DResource_BlockUntilNotBusy);
+ 
++extern void xbox_nv2a_ack_inline_begin(void);
++extern void xbox_nv2a_ack_inline_end(void);
++
+ HLE_EXPORT(CDevice_KickOff)
+ {
+     static int seen;
+     wait_point("CDevice_KickOff", &seen);
+-    if (hle_original_CDevice_KickOff)
++    if (hle_original_CDevice_KickOff) {
++        xbox_nv2a_ack_inline_begin();
+         HLE_CALL_ORIGINAL(CDevice_KickOff);
++        xbox_nv2a_ack_inline_end();
++    }
+ }
+ 
+ HLE_EXPORT(D3D_KickOffAndWaitForIdle)
+ {
+     static int seen;
+     wait_point("D3D_KickOffAndWaitForIdle", &seen);
+-    if (hle_original_D3D_KickOffAndWaitForIdle)
++    if (hle_original_D3D_KickOffAndWaitForIdle) {
++        xbox_nv2a_ack_inline_begin();
+         HLE_CALL_ORIGINAL(D3D_KickOffAndWaitForIdle);
++        xbox_nv2a_ack_inline_end();
++    }
+ }
+ 
+ HLE_EXPORT(D3D_BlockOnTime)
+ {
+     static int seen;
+     wait_point("D3D_BlockOnTime", &seen);
+-    if (hle_original_D3D_BlockOnTime)
++    if (hle_original_D3D_BlockOnTime) {
++        xbox_nv2a_ack_inline_begin();
+         HLE_CALL_ORIGINAL(D3D_BlockOnTime);
++        xbox_nv2a_ack_inline_end();
++    }
+ }
+ 
+ HLE_EXPORT(D3D_BlockOnResource)
+ {
+     static int seen;
+     wait_point("D3D_BlockOnResource", &seen);
+-    if (hle_original_D3D_BlockOnResource)
++    if (hle_original_D3D_BlockOnResource) {
++        xbox_nv2a_ack_inline_begin();
+         HLE_CALL_ORIGINAL(D3D_BlockOnResource);
++        xbox_nv2a_ack_inline_end();
++    }
+ }
+ 
+ HLE_EXPORT(D3DResource_BlockUntilNotBusy)
+ {
+     static int seen;
+     wait_point("D3DResource_BlockUntilNotBusy", &seen);
+-    if (hle_original_D3DResource_BlockUntilNotBusy)
++    if (hle_original_D3DResource_BlockUntilNotBusy) {
++        xbox_nv2a_ack_inline_begin();
+         HLE_CALL_ORIGINAL(D3DResource_BlockUntilNotBusy);
++        xbox_nv2a_ack_inline_end();
++    }
+ }
+ 
+ /* A replaced draw with no stream buffer to read: its stream setup was
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1853,7 +1853,7 @@
+     int64_t until = host_time_ns() + 2000000;
+     int spins = 0;
+ 
+-    while (g_guest_takes == takes_before && g_guest_lock_waiters > 0) {
++    while (g_guest_takes == takes_before && (g_guest_lock_waiters & 0xFFFFF) > 0) {
+         if (++spins > 64) {
+             if (host_time_ns() >= until)
+                 break;
+@@ -1985,7 +1985,7 @@
+ {
+     if (!xbox_GuestLockOn() || !g_guest_cs_ready)
+         return;
+-    if (held > 0 && g_guest_lock_waiters > 0 &&
++    if (held > 0 && (g_guest_lock_waiters & 0xFFFFF) > 0 &&
+         g_guest_takes == g_guest_takes_at_drop) {
+         int64_t now = host_time_ns();
+         if (guest_should_hand_over(now, 0)) {
+@@ -2110,6 +2110,32 @@
+     xbox_GuestLiftedEnter();
+ }
+ 
++static RECOMP_TLS int t_nv2a_inline_ack;
++
++static void nv2a_waiters_add(LONG delta)
++{
++    for (;;) {
++        LONG cur = g_guest_lock_waiters;
++        if (InterlockedCompareExchange((volatile LONG *)&g_guest_lock_waiters,
++                                       cur + delta, cur) == cur)
++            break;
++    }
++}
++
++void xbox_nv2a_ack_inline_begin(void)
++{
++    if (t_nv2a_inline_ack++ == 0)
++        nv2a_waiters_add(-0x100000L);
++}
++
++void xbox_nv2a_ack_inline_end(void)
++{
++    if (t_nv2a_inline_ack > 0 && --t_nv2a_inline_ack == 0)
++        nv2a_waiters_add(+0x100000L);
++}
++
++static void nv2a_ack_pass_fast(void);
++
+ /* RECOMP_BACKEDGE's slow path: another thread is waiting and this one is at
+  * a loop header in lifted code. Hand over if its quantum is up. Called only
+  * when g_guest_lock_waiters is non-zero, so the clock read is off the common
+@@ -2121,6 +2147,12 @@
+     int held;
+     LONG takes;
+ 
++    if (t_nv2a_inline_ack > 0) {
++        nv2a_ack_pass_fast();
++        if ((g_guest_lock_waiters & 0xFFFFF) == 0)
++            return;
++    }
++
+     if (t_rec && t_rec->req && g_guest_depth > 0) {
+         held = xbox_GuestLockDrop();     /* suspended: park, then carry on */
+         while (held-- > 0)
+@@ -2787,6 +2819,44 @@
+     st.idle_sleeps++;
+ }
+ 
++static void nv2a_ack_pass_fast(void)
++{
++    volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
++    if (!regs)
++        return;
++    for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
++        volatile uint32_t *r =
++            (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
++        if (InterlockedCompareExchange(&s_vblank_owns_intr, 0, 0)
++            && intr_status_reg(NV2A_ACK[i].offset))
++            continue;
++        if (*r & NV2A_ACK[i].busy_mask) {
++            *r &= ~NV2A_ACK[i].busy_mask;
++            g_ack_activity++;
++        }
++    }
++    for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
++        volatile uint32_t *r =
++            (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
++        if ((*r & NV2A_IDLE[i].idle_mask) != NV2A_IDLE[i].idle_mask) {
++            *r |= NV2A_IDLE[i].idle_mask;
++            g_ack_activity++;
++        }
++    }
++    {
++        volatile uint32_t *put =
++            (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
++        volatile uint32_t *get =
++            (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
++        if (*get != *put) {
++            *get = *put;
++            g_ack_activity++;
++        }
++    }
++    fence_mirrors_tick();
++    counter_mirrors_tick();
++}
++
+ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+ {
+     volatile uint32_t *regs = (volatile uint32_t *)param;

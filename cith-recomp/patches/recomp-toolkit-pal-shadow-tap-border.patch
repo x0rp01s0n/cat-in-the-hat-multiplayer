@@ -1,0 +1,63 @@
+diff --git a/src/d3d/d3d8_combiners.c b/src/d3d/d3d8_combiners.c
+--- a/src/d3d/d3d8_combiners.c
++++ b/src/d3d/d3d8_combiners.c
+@@ -660,8 +660,8 @@
+  * d3d8_combiners_prepare_draw sets state->shadow): r_t<i> is the compare,
+  * whatever the stage's mode.
+  * Point-filtered maps use the bound sampler, including its border color.
+- * The existing linear path compares four neighbouring texels before
+- * filtering the results.
++ * The filtered path compares four neighboring texels before interpolation.
++ * Manual loads must supply the sampler's border depth for each outside tap.
+  *
+  * Both texture paths call this -- the title's own modes
+  * (emit_xbox_textures) as well as the plain sampler kinds -- so the
+@@ -692,12 +692,17 @@
+     EMIT("            depth = tex%d.SampleLevel(samp%d, uv, 0).r;\n", i, i);
+     EMIT("            s = shadow_test(depth * m, ref);\n");
+     EMIT("        } else {\n");
+-    EMIT("            depth = tex%d.Load(int3(clamp(c0, 0, hi), 0)).r;\n", i);
+-    EMIT("            float s00 = shadow_test(depth * m, ref);\n");
+-    EMIT("            float s10 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 0), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("            float s01 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(0, 1), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("            float s11 = shadow_test(tex%d.Load(int3(clamp(c0 + int2(1, 1), 0, hi), 0)).r * m, ref);\n", i);
+-    EMIT("            s = lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);\n");
++    EMIT("            uint border = (uint)tex_scale[%d].z;\n", i);
++    EMIT("            float4 tests;\n");
++    EMIT("            [unroll] for (int j = 0; j < 4; ++j) {\n");
++    EMIT("                int2 tap = c0 + int2(j & 1, j >> 1);\n");
++    EMIT("                bool outside = ((border & 1u) && (tap.x < 0 || tap.x > hi.x))\n");
++    EMIT("                            || ((border & 2u) && (tap.y < 0 || tap.y > hi.y));\n");
++    EMIT("                float d = outside ? tex_scale[%d].w : tex%d.Load(int3(clamp(tap, 0, hi), 0)).r;\n", i, i);
++    EMIT("                if (j == 0) depth = d;\n");
++    EMIT("                tests[j] = shadow_test(d * m, ref);\n");
++    EMIT("            }\n");
++    EMIT("            s = lerp(lerp(tests.x, tests.y, f.x), lerp(tests.z, tests.w, f.x), f.y);\n");
+     EMIT("        }\n");
+     /* RECOMP_D3D8_SHADOW_VIEW: the draw shows one of these instead
+      * of its colour -- 1 the stored depth, 2 the reference r/q, 3 and
+@@ -1769,6 +1774,10 @@
+                 if (!g_combiner_state.shadow[i])
+                     continue;
+                 const DWORD *tss = d3d8_GetTSS(i);
++                DWORD color = tss[D3DTSS_BORDERCOLOR];
++                cb->tex_scale[i][2] = (float)((tss[D3DTSS_ADDRESSU] == D3DTADDRESS_BORDER ? 1 : 0) |
++                                            (tss[D3DTSS_ADDRESSV] == D3DTADDRESS_BORDER ? 2 : 0));
++                cb->tex_scale[i][3] = (float)((color >> 16) & 0xFF) / 255.0f;
+                 if (tss[D3DTSS_MINFILTER] == D3DTEXF_POINT &&
+                     tss[D3DTSS_MAGFILTER] == D3DTEXF_POINT)
+                     cb->shadow_pad[1] |= 1u << i;
+diff --git a/src/d3d/d3d8_combiners.h b/src/d3d/d3d8_combiners.h
+--- a/src/d3d/d3d8_combiners.h
++++ b/src/d3d/d3d8_combiners.h
+@@ -324,7 +324,9 @@ typedef struct NV2APSConstants {
+      * frame buffer), which a normalised sampler would clamp to one edge
+      * texel. TimeSplitters: Future Perfect's colour-grading pass samples its
+-     * frame buffer this way and came out a single flat colour without it. */
++     * frame buffer this way and came out a single flat colour without it.
++     * For depth sampling, z holds the U/V border flags (bits 0 and 1)
++     * and w is the normalized border depth. */
+     float tex_scale[NV2A_MAX_TEXTURES][4];
+     /* Shadow-map stages: the depth format's largest value per stage (the
+      * texel is stored 0..1 on the host, the title's r/q is in the format's
+      * own units), the compare (D3DCMPFUNC, 0 = unset), and whether to compare

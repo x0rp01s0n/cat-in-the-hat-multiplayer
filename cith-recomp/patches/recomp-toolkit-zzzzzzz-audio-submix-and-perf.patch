@@ -1,0 +1,513 @@
+diff --git a/src/hle/audio_output_sdl.c b/src/hle/audio_output_sdl.c
+index a72113c..6620f3a 100644
+--- a/src/hle/audio_output_sdl.c
++++ b/src/hle/audio_output_sdl.c
+@@ -91,7 +91,7 @@ typedef struct {
+     RecompAudioMix mix;
+     float gain;
+ } submix;
+-#define SUBMIXES 32u
++#define SUBMIXES 128u
+ 
+ /* Every voice is handed to SDL as float frames in the device's own channel
+  * layout, with its mix and the fold-down (audio_speakers.h) already applied:
+@@ -298,10 +298,13 @@ static SDL_AudioDeviceID bus_open(float gain)
+ /* Express the 48 kHz impulse response and ear delay in source frames.
+  * The SDL stream still owns resampling and counts the original PCM frames. */
+ static uint32_t make_hrir_kernel(const RecompAudioHrir *hrir, float scale,
+-                                 float kernel[2][HRIR_HISTORY])
++                                 float kernel[2][HRIR_HISTORY],
++                                 uint32_t ear_lo[2], uint32_t ear_hi[2])
+ {
+     uint32_t len = 0;
+     float peak_gain[2] = {0.0f, 0.0f};
++    ear_lo[0] = ear_lo[1] = HRIR_HISTORY;
++    ear_hi[0] = ear_hi[1] = 0;
+     if (!(scale > 0.0f) ||
+         !((fabsf(hrir->delay) + RECOMP_HRIR_TAPS) * scale < HRIR_HISTORY - 1u))
+         return 0;
+@@ -321,6 +324,8 @@ static uint32_t make_hrir_kernel(const RecompAudioHrir *hrir, float scale,
+             float tap = hrir->taps[ear][k] * gain;
+             kernel[ear][lo] += (1.0f - frac) * tap;
+             kernel[ear][lo + 1u] += frac * tap;
++            if (lo < ear_lo[ear]) ear_lo[ear] = lo;
++            if (lo + 2u > ear_hi[ear]) ear_hi[ear] = lo + 2u;
+             if (lo + 2u > len) len = lo + 2u;
+         }
+     }
+@@ -329,8 +334,8 @@ static uint32_t make_hrir_kernel(const RecompAudioHrir *hrir, float scale,
+ 
+ /* Apply the voice filter and fold the dry and spatial bins into device channels. */
+ static float *mix_pcm(voice *v, slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm,
+-                      uint32_t bytes, uint32_t channels, uint32_t bits, uint32_t *out_bytes,
+-                      float **send_out)
++                      uint32_t bytes, uint32_t channels, uint32_t bits, float gain,
++                      uint32_t *out_bytes, float **send_out)
+ {
+     static float *buf, *sendbuf;
+     static uint32_t cap, sendcap;
+@@ -344,21 +349,22 @@ static float *mix_pcm(voice *v, slot_mix *m, const RecompAudioMix *mix, const ui
+         buf = grown;
+         cap = need;
+     }
++    if (gain <= 0.0f && !send_out) {
++        memset(buf, 0, need);
++        *out_bytes = need;
++        return buf;
++    }
+     float into[2][RECOMP_FOLD_MAX_CHANNELS];
+     float spatial[2][RECOMP_FOLD_MAX_CHANNELS] = {{0}};
+     float kernel[2][HRIR_HISTORY];
++    uint32_t ear_lo[2], ear_hi[2];
+     uint32_t hrir_len = channels == 1u && mix->hrir.enabled ?
+         make_hrir_kernel(&mix->hrir, (float)v->sample_rate *
+-                         SDL_GetAudioStreamFrequencyRatio(v->stream) / 48000.0f, kernel) : 0u;
++                         SDL_GetAudioStreamFrequencyRatio(v->stream) / 48000.0f,
++                         kernel, ear_lo, ear_hi) : 0u;
+     uint32_t n = g_out_channels, k;
+     float *sendp = NULL;
+ 
+-    if (!hrir_len && v->hrir_active) {
+-        memset(v->hrir_history, 0, sizeof v->hrir_history);
+-        v->hrir_pos = 0;
+-    }
+-    v->hrir_active = hrir_len != 0u;
+-
+     /* The reverb send, filtered as the dry path is, in channel 0. */
+     if (send_out) {
+         if (need > sendcap) {
+@@ -373,6 +379,7 @@ static float *mix_pcm(voice *v, slot_mix *m, const RecompAudioMix *mix, const ui
+         *send_out = sendbuf;
+     }
+ 
++    int has_spatial = 0;
+     for (c = 0; c < 2u; c++)
+         for (k = 0; k < n; k++) {
+             into[c][k] = 0.0f;
+@@ -384,9 +391,19 @@ static float *mix_pcm(voice *v, slot_mix *m, const RecompAudioMix *mix, const ui
+                     float spatial_gain = mix->xtlk[c][s] * g_fold[s][k];
+                     spatial[ear][k] += spatial_gain;
+                     into[c][k] -= spatial_gain;
++                    if (fabsf(spatial_gain) > 1e-6f)
++                        has_spatial = 1;
+                 }
+             }
+         }
++    if (!has_spatial)
++        hrir_len = 0u;
++    if (!hrir_len && v->hrir_active) {
++        memset(v->hrir_history, 0, sizeof v->hrir_history);
++        v->hrir_pos = 0;
++    }
++    v->hrir_active = hrir_len != 0u;
++
+     for (f = 0; f < frames; f++) {
+         float *o = buf + (size_t)f * n;
+         for (k = 0; k < n; k++)
+@@ -404,16 +421,16 @@ static float *mix_pcm(voice *v, slot_mix *m, const RecompAudioMix *mix, const ui
+             for (k = 0; k < n; k++)
+                 o[k] += x * into[c][k];
+             if (hrir_len) {
+-                float ear[2] = {0.0f, 0.0f};
+-                v->hrir_history[v->hrir_pos] = x;
+-                for (k = 0; k < hrir_len; k++) {
+-                    float delayed = v->hrir_history[(v->hrir_pos - k) & (HRIR_HISTORY - 1u)];
+-                    ear[0] += delayed * kernel[0][k];
+-                    ear[1] += delayed * kernel[1][k];
+-                }
+-                v->hrir_pos = (v->hrir_pos + 1u) & (HRIR_HISTORY - 1u);
++                float ear0 = 0.0f, ear1 = 0.0f;
++                uint32_t pos = v->hrir_pos;
++                v->hrir_history[pos] = x;
++                for (k = ear_lo[0]; k < ear_hi[0]; k++)
++                    ear0 += v->hrir_history[(pos - k) & (HRIR_HISTORY - 1u)] * kernel[0][k];
++                for (k = ear_lo[1]; k < ear_hi[1]; k++)
++                    ear1 += v->hrir_history[(pos - k) & (HRIR_HISTORY - 1u)] * kernel[1][k];
++                v->hrir_pos = (pos + 1u) & (HRIR_HISTORY - 1u);
+                 for (k = 0; k < n; k++)
+-                    o[k] += ear[0] * spatial[0][k] + ear[1] * spatial[1][k];
++                    o[k] += ear0 * spatial[0][k] + ear1 * spatial[1][k];
+             }
+             if (sendp)
+                 sendp[(size_t)f * n] += x * mix->reverb[c];
+@@ -1175,7 +1192,7 @@ int recomp_audio_output_submit(uint32_t slot, const uint8_t *pcm, uint32_t bytes
+         uint32_t out_bytes = 0;
+         float *send = NULL;
+         const float *frames = mix_pcm(v, &g_mixes[slot], &eff, pcm, bytes, channels,
+-                                      bits_per_sample, &out_bytes, v->send ? &send : NULL);
++                                      bits_per_sample, gain, &out_bytes, v->send ? &send : NULL);
+         if (!frames || !SDL_PutAudioStreamData(v->stream, frames, (int)out_bytes)) {
+             drop_buffer(slot, "submit");
+             pthread_mutex_unlock(&g_lock);
+diff --git a/src/hle/audio_output_xaudio2.cpp b/src/hle/audio_output_xaudio2.cpp
+index c906ca6..df97f49 100644
+--- a/src/hle/audio_output_xaudio2.cpp
++++ b/src/hle/audio_output_xaudio2.cpp
+@@ -8,6 +8,8 @@
+ #include "audio_output.h"
+ #include "audio_health.h"
+ 
++extern "C" int recomp_verbose_logging(void);
++
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ #include <objbase.h>
+@@ -77,7 +79,7 @@ struct Submix {
+     IXAudio2SubmixVoice *voice;
+     uint32_t channels;
+ };
+-constexpr uint32_t kSubmixCount = 32;
++constexpr uint32_t kSubmixCount = 128;
+ 
+ /* Voices may play up to this much faster than they are submitted. */
+ constexpr float kMaxFrequencyRatio = 8.0f;
+@@ -384,8 +386,10 @@ void applyMix(uint32_t slot, OutputVoice &voice)
+     voice.mix_applied = sm.generation;
+ }
+ 
+-/* XAudio2 cannot destroy a submix while another voice sends to it. */
+-void destroySubmix(Submix &sub)
++/* XAudio2 cannot destroy a submix while another voice sends to it. Detach under
++   output_lock and let the caller destroy the voice after releasing output_lock,
++   since DestroyVoice waits for the XAudio2 audio thread quantum. */
++IXAudio2SubmixVoice *detachSubmix(Submix &sub)
+ {
+     uint32_t key = sub.key;
+     IXAudio2SubmixVoice *target = sub.voice;
+@@ -398,7 +402,7 @@ void destroySubmix(Submix &sub)
+         if (voice.route_applied == key)
+             destroyVoice(voice);
+     }
+-    target->DestroyVoice();
++    return target;
+ }
+ 
+ float gainOf(int32_t hundredth_db)
+@@ -628,9 +632,20 @@ extern "C" void recomp_audio_output_shutdown(void)
+ 
+ extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
+ {
+-    std::lock_guard<std::mutex> hold(output_lock);
+-    checkCriticalError();
+-    if (slot < kVoiceCount) destroyVoice(voices[slot]);
++    OutputVoice doomed{};
++    {
++        std::lock_guard<std::mutex> hold(output_lock);
++        checkCriticalError();
++        if (slot < kVoiceCount) {
++            doomed = voices[slot];
++            voices[slot] = {};
++        }
++    }
++    if (doomed.source)
++        destroyVoice(doomed);
++    else {
++        for (auto &buffer : doomed.buffers) std::free(buffer.data);
++    }
+ }
+ 
+ /* Not drained here yet: as reset_voice, the behaviour this backend has
+@@ -667,56 +682,66 @@ extern "C" void recomp_audio_output_set_submix(uint32_t key, uint32_t channels,
+                                                int32_t volume_hundredth_db)
+ {
+     recomp_audio_output_initialize();
+-    std::lock_guard<std::mutex> hold(output_lock);
+-    if (!engine || !key || !mix || !master_channels) return;
+-    if (channels < 1 || channels > 2) channels = 2;
+-    Submix *sub = findSubmix(key);
+-    if (sub && sub->channels != channels) {
+-        /* A different shape: make it again, and point what was routed to it
+-           there anew at the next submission. */
+-        destroySubmix(*sub);
+-        sub = nullptr;
+-    }
+-    if (!sub) {
+-        for (auto &s : submixes) if (!s.voice) { sub = &s; break; }
++    IXAudio2SubmixVoice *doomed = nullptr;
++    {
++        std::lock_guard<std::mutex> hold(output_lock);
++        if (!engine || !key || !mix || !master_channels) return;
++        if (channels < 1 || channels > 2) channels = 2;
++        Submix *sub = findSubmix(key);
++        if (sub && sub->channels != channels) {
++            /* A different shape: make it again, and point what was routed to it
++               there anew at the next submission. */
++            doomed = detachSubmix(*sub);
++            sub = nullptr;
++        }
+         if (!sub) {
+-            static bool said;
+-            if (!said) {
+-                said = true;
+-                std::fprintf(stderr, "[audio-output] more than %u mix-in buffers; "
+-                             "the rest play to the speakers\n", kSubmixCount);
++            for (auto &s : submixes) if (!s.voice) { sub = &s; break; }
++            if (!sub) {
++                static bool said;
++                if (!said) {
++                    said = true;
++                    std::fprintf(stderr, "[audio-output] more than %u mix-in buffers; "
++                                 "the rest play to the speakers\n", kSubmixCount);
++                }
++                goto out_destroy;
+             }
+-            return;
+-        }
+-        XAUDIO2_VOICE_DETAILS details{};
+-        master->GetVoiceDetails(&details);
+-        XAUDIO2_SEND_DESCRIPTOR d[2] = {{0, dryTarget()}, {0, reverb_voice}};
+-        XAUDIO2_VOICE_SENDS sends{reverb_voice ? 2u : 1u, d};
+-        if (FAILED(engine->CreateSubmixVoice(&sub->voice, channels, details.InputSampleRate,
+-                                             0, 0, &sends, nullptr))) {
+-            sub->voice = nullptr;
+-            return;
++            XAUDIO2_VOICE_DETAILS details{};
++            master->GetVoiceDetails(&details);
++            XAUDIO2_SEND_DESCRIPTOR d[2] = {{0, dryTarget()}, {0, reverb_voice}};
++            XAUDIO2_VOICE_SENDS sends{reverb_voice ? 2u : 1u, d};
++            if (FAILED(engine->CreateSubmixVoice(&sub->voice, channels, details.InputSampleRate,
++                                                 0, 0, &sends, nullptr))) {
++                sub->voice = nullptr;
++                goto out_destroy;
++            }
++            sub->key = key;
++            sub->channels = channels;
++            if (recomp_verbose_logging())
++                std::fprintf(stderr, "[audio-output] mix-in buffer %08X: %u-channel submix\n",
++                             key, channels);
+         }
+-        sub->key = key;
+-        sub->channels = channels;
+-        std::fprintf(stderr, "[audio-output] mix-in buffer %08X: %u-channel submix\n",
+-                     key, channels);
++        applyLevels(sub->voice, channels, *mix);
++        sub->voice->SetVolume(gainOf(volume_hundredth_db));
+     }
+-    applyLevels(sub->voice, channels, *mix);
+-    sub->voice->SetVolume(gainOf(volume_hundredth_db));
++out_destroy:
++    if (doomed) doomed->DestroyVoice();
+ }
+ 
+ extern "C" void recomp_audio_output_remove_submix(uint32_t key)
+ {
+     if (!key) return;
+-    std::lock_guard<std::mutex> hold(output_lock);
+-    for (auto &mix : mixes)
+-        if (mix.route == key) {
+-            mix.route = 0;
+-            if (++mix.generation == 0) mix.generation = 1;
+-        }
+-    if (Submix *sub = findSubmix(key))
+-        destroySubmix(*sub);
++    IXAudio2SubmixVoice *doomed = nullptr;
++    {
++        std::lock_guard<std::mutex> hold(output_lock);
++        for (auto &mix : mixes)
++            if (mix.route == key) {
++                mix.route = 0;
++                if (++mix.generation == 0) mix.generation = 1;
++            }
++        if (Submix *sub = findSubmix(key))
++            doomed = detachSubmix(*sub);
++    }
++    if (doomed) doomed->DestroyVoice();
+ }
+ 
+ extern "C" void recomp_audio_output_set_reverb(const RecompI3dl2 *room)
+diff --git a/src/hle/hle_dsound.c b/src/hle/hle_dsound.c
+index 8a1ca75..5385e6f 100644
+--- a/src/hle/hle_dsound.c
++++ b/src/hle/hle_dsound.c
+@@ -165,13 +165,19 @@ typedef struct Notify {
+ 
+ static Buffer g_buffers[SLOTS];
+ static Notify g_notify[SLOTS];
+-enum { MAX_MIXINS = 32u };
++enum { MAX_MIXINS = 128u };
+ static struct {
+     uint32_t key, channels;
+     uint64_t serial;
+     int32_t volume;
+     RecompAudioMix mix;
+ } g_told_mixins[MAX_MIXINS];
++static volatile long g_service_running;
++
++int hle_dsound_service_running(void)
++{
++    return g_service_running != 0;
++}
+ static CRITICAL_SECTION g_lock;
+ static INIT_ONCE g_lock_once = INIT_ONCE_STATIC_INIT;
+ 
+@@ -204,7 +210,15 @@ void hle_dsound_buffer_created(uint32_t key, uint32_t flags, uint32_t mixbins)
+ {
+     if (!key) return;
+     lock();
+-    unpublish_mix_in(key, 0u);
++    if (hle_dsound_service_running()) {
++        for (uint32_t i = 0; i < MAX_MIXINS; ++i)
++            if (g_told_mixins[i].key == key) {
++                g_told_mixins[i].serial = 0;
++                break;
++            }
++    } else {
++        unpublish_mix_in(key, 0u);
++    }
+     hle_ds3d_created(key, flags, mixbins);
+     unlock();
+ }
+@@ -1047,6 +1061,15 @@ static void mixins_service(uint64_t now)
+         return;
+     last = now;
+     lock();
++    for (uint32_t i = 0; i < MAX_MIXINS; i++) {
++        if (g_told_mixins[i].key &&
++            hle_ds3d_live_mix_in(g_told_mixins[i].key) != g_told_mixins[i].serial) {
++            uint32_t dead_key = g_told_mixins[i].key;
++            g_told_mixins[i].key = 0;
++            g_told_mixins[i].serial = 0;
++            recomp_audio_output_remove_submix(dead_key);
++        }
++    }
+     n = hle_ds3d_mixins(targets, MAX_MIXINS);
+     for (uint32_t i = 0; i < n; i++)
+         publish_mix_in(targets[i].key, targets[i].serial);
+@@ -1102,6 +1125,7 @@ static BOOL CALLBACK start_service(PINIT_ONCE once, PVOID param, PVOID *ctx)
+         return TRUE;
+     }
+     CloseHandle(thread);
++    g_service_running = 1;
+     fprintf(stderr, "[DSOUND] service thread feeds buffers and streams every %d ms\n",
+             SERVICE_PERIOD_US / 1000);
+     fflush(stderr);
+@@ -1562,7 +1586,8 @@ static uint32_t pause_buffer(uint32_t iface, uint32_t how)
+     lock();
+     b = find(iface);
+     if (b) {
+-        pump(b, now);
++        if (!hle_dsound_service_running())
++            pump(b, now);
+         recomp_dsound_buffer_cursor(&b->model, now);
+         b->synch_held = how == DSBPAUSE_SYNCHPLAYBACK;
+         if (how == DSBPAUSE_RESUME) {
+@@ -1667,7 +1692,8 @@ HLE_EXPORT(IDirectSoundBuffer_GetStatus)
+     lock();
+     b = find(iface);
+     if (b) {
+-        pump(b, now);
++        if (!hle_dsound_service_running())
++            pump(b, now);
+         recomp_dsound_buffer_cursor(&b->model, now);
+         if (b->model.playing)
+             status = 1u | ((b->model.play_flags & RECOMP_DSOUND_PLAY_LOOPING) ? 4u : 0u);
+@@ -1816,11 +1842,14 @@ static uint32_t set_rate(uint32_t iface, uint32_t frequency)
+     b = model_for(iface, now);
+     if (b) {
+         uint32_t before = b->model.sample_rate;
+-        pump(b, now);
+-        b->asked_rate = frequency;
+-        result = recomp_dsound_buffer_set_frequency(&b->model, frequency, now);
+-        if (result == RECOMP_DSOUND_OK && b->model.sample_rate != before)
+-            (void)recomp_dsound_buffer_set_frequency(&b->output_model, frequency, now);
++        if (frequency != b->asked_rate || before == 0u) {
++            if (!hle_dsound_service_running())
++                pump(b, now);
++            b->asked_rate = frequency;
++            result = recomp_dsound_buffer_set_frequency(&b->model, frequency, now);
++            if (result == RECOMP_DSOUND_OK && b->model.sample_rate != before)
++                (void)recomp_dsound_buffer_set_frequency(&b->output_model, frequency, now);
++        }
+     }
+     unlock();
+     return result;
+@@ -2084,16 +2113,18 @@ HLE_EXPORT(DirectSoundDoWork)
+             HLE_RETURN(0);
+         last_pass_ms = pass_ms;
+     }
+-    lock();
+-    for (i = 0; i < SLOTS; i++) {
+-        if (g_buffers[i].iface != 0u) {
+-            Buffer *b = model_for_known(&g_buffers[i],
+-                                        g_buffers[i].iface, now);
+-            if (b)
+-                pump(b, now);
++    if (!hle_dsound_service_running()) {
++        lock();
++        for (i = 0; i < SLOTS; i++) {
++            if (g_buffers[i].iface != 0u) {
++                Buffer *b = model_for_known(&g_buffers[i],
++                                            g_buffers[i].iface, now);
++                if (b)
++                    pump(b, now);
++            }
+         }
++        unlock();
+     }
+-    unlock();
+     hle_dsound_stream_tick(now);      /* streams: feed the host, complete packets */
+     HLE_RETURN(0);
+ }
+diff --git a/src/hle/hle_dsound_stream.c b/src/hle/hle_dsound_stream.c
+index ed9137c..0f51291 100644
+--- a/src/hle/hle_dsound_stream.c
++++ b/src/hle/hle_dsound_stream.c
+@@ -66,6 +66,7 @@ long __stdcall xbox_NtSetEvent(void *EventHandle, long *PreviousState);   /* NTS
+ int xbox_bridge_set_guest_event(uint32_t va);                         /* kernel_bridge.c */
+ void *xbox_bridge_resolve_handle(uint32_t token);                          /* kernel_bridge.c */
+ void hle_dsound_service_start(void);                                       /* hle_dsound.c */
++int  hle_dsound_service_running(void);                                     /* hle_dsound.c */
+ 
+ enum {
+     /* Streams the title has made, and host voices to play them on. A stream
+@@ -680,15 +681,20 @@ static void refeed(Stream *s, uint64_t now)
+ 
+ static void tick(Stream *s, uint64_t now)
+ {
++    int service = hle_dsound_service_running();
++    if (service && !s->callback)
++        return;
+     sync_to_host(s, now);
+     complete_passed(s, now);
+-    pump(s, now);
+-    /* Played out and quiet for a while: the voice goes back to the pool. */
+-    if (s->voice && s->count == 0 && now - s->active_ms >= VOICE_IDLE_MS) {
+-        uint64_t played = 0;
+-        uint32_t queued = 0;
+-        if (!recomp_audio_output_position(slot_of(s), &played, &queued) || queued == 0)
+-            release_voice(s);
++    if (!service) {
++        pump(s, now);
++        /* Played out and quiet for a while: the voice goes back to the pool. */
++        if (s->voice && s->count == 0 && now - s->active_ms >= VOICE_IDLE_MS) {
++            uint64_t played = 0;
++            uint32_t queued = 0;
++            if (!recomp_audio_output_position(slot_of(s), &played, &queued) || queued == 0)
++                release_voice(s);
++        }
+     }
+ }
+ 
+@@ -715,6 +721,12 @@ void hle_dsound_stream_service(uint64_t now)
+         if (!s->callback)
+             complete_passed(s, now);
+         pump(s, now);
++        if (s->voice && s->count == 0 && now - s->active_ms >= VOICE_IDLE_MS) {
++            uint64_t played = 0;
++            uint32_t queued = 0;
++            if (!recomp_audio_output_position(slot_of(s), &played, &queued) || queued == 0)
++                release_voice(s);
++        }
+     }
+     unlock();
+ }
+@@ -1015,7 +1027,8 @@ HLE_EXPORT(CDirectSoundStream_Process)
+                 s->iface, p->size, p->data, s->count, s->channels, s->rate, s->volume,
+                 s->voice - 1);
+     }
+-    pump(s, now);
++    if (!hle_dsound_service_running())
++        pump(s, now);
+     unlock();
+     HLE_RETURN(DS_OK);
+ }

@@ -1,0 +1,54 @@
+diff --git a/scripts/make_macos_app.py b/scripts/make_macos_app.py
+--- a/scripts/make_macos_app.py
++++ b/scripts/make_macos_app.py
+@@ -28,6 +28,7 @@ What goes in <name>.app/Contents:
+                                    at @rpath with install_name_tool
+     Resources/vulkan/icd.d/MoltenVK_icd.json   the driver manifest, pointing at
+                                    ../../../Frameworks/libMoltenVK.dylib
++    Resources/input_bindings.json  when supplied alongside the executable
+     Resources/game/                only with --game (an APFS clone, so no space)
+     Info.plist                     NSHighResolutionCapable, games category
+ 
+@@ -228,6 +229,9 @@
+ 
+     binary = macos / exe.name
+     copy_file(exe, binary)
++    bindings = exe.with_name("input_bindings.json")
++    if bindings.is_file():
++        copy_file(bindings, resources / bindings.name)
+ 
+     # The renderer's run-time pieces, which nothing links (they are dlopened).
+     for dst_name, src in pieces.items():
+diff --git a/src/input/input_bindings.c b/src/input/input_bindings.c
+--- a/src/input/input_bindings.c
++++ b/src/input/input_bindings.c
+@@ -607,9 +607,8 @@ static int readable(const char *path)
+     return 1;
+ }
+ 
+-/* RECOMP_INPUT_CONFIG, then the per-user file the UI writes, then one beside
+- * the executable (the working directory a title's run.bat starts in), so a
+- * title can ship a config of its own. */
++/* Explicit config, per-user file, then working-directory config. On macOS
++ * a Finder launch can also use defaults shipped in the app's Resources. */
+ static int find_config(char *out, size_t n)
+ {
+     const char *env = getenv("RECOMP_INPUT_CONFIG");
+@@ -637,7 +636,16 @@ static int find_config(char *out, size_t n)
+             return 1;
+     }
+     snprintf(out, n, "input_bindings.json");
+-    return readable(out);
++    if (readable(out))
++        return 1;
++#if defined(__APPLE__)
++    const char *base = SDL_GetBasePath();
++    if (base) {
++        snprintf(out, n, "%sinput_bindings.json", base);
++        return readable(out);
++    }
++#endif
++    return 0;
+ }
+ 
+ static char *read_file(const char *path)

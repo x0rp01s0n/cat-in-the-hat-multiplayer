@@ -1,0 +1,65 @@
+diff --git a/src/hle/hle_d3d8_texture.c b/src/hle/hle_d3d8_texture.c
+--- a/src/hle/hle_d3d8_texture.c
++++ b/src/hle/hle_d3d8_texture.c
+@@ -262,6 +262,12 @@ static uint32_t obj_field(uint32_t va, uint32_t off)
+     return HLE_MEM32(va + off);
+ }
+ 
++static int is_texture_object(uint32_t common)
++{
++    uint32_t type = common & COMMON_TYPE_MASK;
++    return type == COMMON_TYPE_TEXTURE || type == COMMON_TYPE_SURFACE;
++}
++
+ static int read_layout(uint32_t va, texture_layout *t)
+ {
+     uint32_t common = obj_field(va, 0);
+@@ -281,7 +287,6 @@ static int read_layout(uint32_t va, texture_layout *t)
+      * the whole graded frame came out white -- once per frame, for 3,296 of
+      * the run's skipped binds. */
+-    if ((common & COMMON_TYPE_MASK) != COMMON_TYPE_TEXTURE &&
+-        (common & COMMON_TYPE_MASK) != COMMON_TYPE_SURFACE) {
++    if (!is_texture_object(common)) {
+         g_skip_type++;
+         return 0;
+     }
+@@ -2097,6 +2102,15 @@ HLE_EXPORT(D3DDevice_SwitchTexture)
+         hle_d3d8_texture_by_state(((method & 0x1FFCu) - 0x1B00u) / 0x40u, data, format);
+ }
+ 
++/* A released descriptor can retain Data and Format after its type is cleared.
++ * Do not let it hide a live object or the fallback based on the push packet. */
++static int live_texture_matches(const texture_entry *c, uint32_t data, uint32_t format)
++{
++    return c->host && c->va && !is_synth(c->va) && c->data == data && c->format == format &&
++           is_texture_object(HLE_MEM32(c->va)) &&
++           HLE_MEM32(c->va + 4) == data && HLE_MEM32(c->va + 12) == format;
++}
++
+ /* A stage's texture named by its offset and format alone, as SwitchTexture
+  * and the push buffer name it (SET_TEXTURE_OFFSET / SET_TEXTURE_FORMAT, 0x1B00
+  * and 0x1B04 + 64 per stage): found among the textures already mirrored by its
+@@ -2112,11 +2126,9 @@ void hle_d3d8_texture_by_state(uint32_t stage, uint32_t data, uint32_t format)
+         if (!hle_d3d8_shadow_device() || stage >= 4u)
+             return;
+         for (i = 0; i < g_texture_count; i++) {
+             texture_entry *c = &g_textures[i];
+-            if (c->host && c->va && !is_synth(c->va) && c->data == data &&
+-                c->format == format &&
+-                HLE_MEM32(c->va + 4) == data && HLE_MEM32(c->va + 12) == format) {
++            if (live_texture_matches(c, data, format)) {
+                 va = c->va;
+                 break;
+             }
+         }
+@@ -2140,9 +2152,7 @@ void hle_d3d8_texture_by_state(uint32_t stage, uint32_t data, uint32_t format)
+                 va = 0;
+             for (i = 0; !va && i < g_texture_count; i++) {
+                 texture_entry *c = &g_textures[i];
+-                if (c->host && c->va && !is_synth(c->va) && c->data == data &&
+-                    c->format == format && (c->size >> 24) == pitch &&
+-                    HLE_MEM32(c->va + 4) == data && HLE_MEM32(c->va + 12) == format)
++                if ((c->size >> 24) == pitch && live_texture_matches(c, data, format))
+                     va = c->va;
+             }
+             for (i = 0; !va && !same && i < g_texture_count; i++) {

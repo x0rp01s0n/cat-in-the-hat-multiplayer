@@ -1,0 +1,644 @@
+diff --git a/src/d3d/d3d8_display.c b/src/d3d/d3d8_display.c
+index b37f3ca..91aca42 100644
+--- a/src/d3d/d3d8_display.c
++++ b/src/d3d/d3d8_display.c
+@@ -122,6 +122,7 @@ const D3D8DisplayPolicy *d3d8_display_policy(void)
+  * alone. */
+ static int      g_title_narrow;
+ static int      g_title_said, g_last_wide = -1;
++static int      g_presented_wide = -1;
+ static unsigned g_frames;
+ /* What the title last said, kept apart from the frame-by-frame answer so the
+  * automatic one (xbox_D3D8SetWideFramesAuto) can narrow a frame further but
+@@ -142,6 +143,11 @@ int d3d8_display_wide_now(void)
+     return d3d8_display_policy()->widescreen && !g_title_narrow;
+ }
+ 
++int d3d8_display_presented_wide(void)
++{
++    return g_presented_wide >= 0 ? g_presented_wide : d3d8_display_wide_now();
++}
++
+ /* Widescreen by what a frame draws (xbox_D3D8SetWideFramesAuto): whether
+  * the frame in hand has drawn anything in perspective onto the screen. */
+ static int g_auto_wide, g_frame_drew_3d;
+@@ -160,6 +166,7 @@ void d3d8_display_frame_done(void)
+ {
+     int wide = d3d8_display_wide_now();
+ 
++    g_presented_wide = wide;
+     g_frames++;
+     if (g_title_said && d3d8_display_policy()->widescreen && wide != g_last_wide) {
+         fprintf(stderr, "D3D8 display: frame %u on at %s\n", g_frames,
+diff --git a/src/d3d/d3d8_display.h b/src/d3d/d3d8_display.h
+index c1c8647..e9921e1 100644
+--- a/src/d3d/d3d8_display.h
++++ b/src/d3d/d3d8_display.h
+@@ -55,6 +55,8 @@ const D3D8DisplayPolicy *d3d8_display_policy(void);
+  * (xbox_D3D8SetWideFrames). Everything that treats a frame as widescreen
+  * -- the 2D squeeze, the shape at present -- asks this. */
+ int  d3d8_display_wide_now(void);
++/* Shape that was resolved to the window, for pointer coordinates. */
++int  d3d8_display_presented_wide(void);
+ /* A frame has been presented (it notes each change of shape in the log). */
+ void d3d8_display_frame_done(void);
+ /* A draw in perspective onto the screen, for xbox_D3D8SetWideFramesAuto. */
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+index 0921a62..21e251b 100644
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -75,6 +75,7 @@ static void held_redraw(void);   /* with the overlay's switches, below */
+ #include "recomp_config.h"
+ 
+ #include "d3d8_xbox.h"
++#include "d3d8_display.h"
+ #include "d3d8_vsh.h"
+ #include "d3d8_overlay.h"
+ #include "d3d8_movie.h"
+@@ -166,6 +167,7 @@ static unsigned long g_shadow_swaps;
+ 
+ #ifdef _WIN32
+ #define SHADOW_WM_DESTROY (WM_APP + 1)
++#define SHADOW_WM_WINDOW_MODE (WM_APP + 2)
+ #else
+ #include "host.h"
+ #endif
+@@ -321,6 +323,99 @@ extern void xbox_HostExit(const char *why);
+ 
+ static int  g_shadow_fullscreen;
+ 
++/* A title arms a named menu while processing input. Window-thread clicks
++ * cannot live beyond that screen or linger through a stalled guest frame. */
++enum { MENU_CLICK_LIFETIME_MS = 150 };
++static SRWLOCK g_menu_click_lock = SRWLOCK_INIT;
++static uint32_t g_menu_cookie;
++static uint64_t g_menu_active_until;
++static struct {
++    uint64_t at;
++    float x, y;
++    int width, height;
++} g_menu_click;
++
++void recomp_menu_click_active(uint32_t menu_cookie)
++{
++    uint64_t now = GetTickCount64();
++
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    if (!menu_cookie || menu_cookie != g_menu_cookie || now > g_menu_active_until)
++        g_menu_click.width = 0;
++    g_menu_cookie = menu_cookie;
++    g_menu_active_until = now + MENU_CLICK_LIFETIME_MS;
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++}
++
++static void shadow_left_click(void *user, float x, float y, int width, int height)
++{
++    uint64_t now = GetTickCount64();
++    (void)user;
++
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    if (width <= 0 || height <= 0) {
++        g_menu_click.width = 0;
++    } else if (g_menu_cookie && now <= g_menu_active_until) {
++        g_menu_click.at = now;
++        g_menu_click.x = x;
++        g_menu_click.y = y;
++        g_menu_click.width = width;
++        g_menu_click.height = height;
++    }
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++}
++
++static int take_menu_click(float *x, float *y, int edge_anchored)
++{
++    uint64_t now = GetTickCount64();
++    UINT width = 0, height = 0;
++    float pixel_x = 0, pixel_y = 0;
++    D3D8DisplayFit fit;
++
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    if (g_menu_click.width > 0 && now <= g_menu_active_until &&
++        now - g_menu_click.at <= MENU_CLICK_LIFETIME_MS) {
++        width = (UINT)g_menu_click.width;
++        height = (UINT)g_menu_click.height;
++        pixel_x = g_menu_click.x;
++        pixel_y = g_menu_click.y;
++    }
++    g_menu_click.width = 0;
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++    if (!width || !g_shadow_width || !g_shadow_height)
++        return 0;
++    if (d3d8_display_presented_wide()) {
++        fit = d3d8_display_fit(16, 9, width, height);
++        if (d3d8_display_policy()->centre_2d) {
++            D3D8DisplayFit ui = d3d8_display_fit(g_shadow_width, g_shadow_height, fit.w, fit.h);
++            if (edge_anchored)
++                ui.x = pixel_x < fit.x + fit.w * 0.5f ? 0 : fit.w - ui.w;
++            ui.x += fit.x;
++            ui.y += fit.y;
++            fit = ui;
++        }
++    } else {
++        fit = d3d8_display_fit(g_shadow_width, g_shadow_height, width, height);
++    }
++    if (pixel_x < fit.x || pixel_x >= fit.x + fit.w ||
++        pixel_y < fit.y || pixel_y >= fit.y + fit.h)
++        return 0;
++    *x = (pixel_x - fit.x) / fit.w;
++    *y = (pixel_y - fit.y) / fit.h;
++    return 1;
++}
++
++int recomp_menu_take_click(float *x, float *y)
++{
++    return take_menu_click(x, y, 0);
++}
++
++/* Invert a 4:3 control anchored to the nearer side of the wide frame. */
++int recomp_menu_take_click_edges(float *x, float *y)
++{
++    return take_menu_click(x, y, 1);
++}
++
+ #ifdef _WIN32
+ /* ---------------------------------------------- the window, on Windows
+  *
+@@ -455,6 +550,13 @@ static void shadow_mouse_raw(LPARAM lp)
+ 
+ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
++    if (msg == WM_LBUTTONDOWN && GetFocus() == hwnd && !shadow_mouse_look()) {
++        RECT area;
++
++        if (GetClientRect(hwnd, &area))
++            shadow_left_click(NULL, (short)LOWORD(lp), (short)HIWORD(lp),
++                               area.right - area.left, area.bottom - area.top);
++    }
+     if (shadow_mouse_button(hwnd, msg, wp))
+         return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP ? TRUE : 0;
+     switch (msg) {
+@@ -465,9 +567,10 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+         /* Switched to by keyboard: take the pointer now. Clicked to the
+          * front: on the click, if it lands in the window (shadow_mouse_button)
+          * -- one on the title bar is someone moving the window. */
+-        if (LOWORD(wp) == WA_INACTIVE)
++        if (LOWORD(wp) == WA_INACTIVE) {
++            shadow_left_click(NULL, 0, 0, 0, 0);
+             shadow_mouse_capture(hwnd, 0);
+-        else if (LOWORD(wp) == WA_ACTIVE && !HIWORD(wp))   /* not minimised */
++        } else if (LOWORD(wp) == WA_ACTIVE && !HIWORD(wp))   /* not minimised */
+             shadow_mouse_capture(hwnd, 1);
+         break;
+     case WM_CANCELMODE:
+@@ -480,10 +583,18 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+         }
+         break;
+     case WM_SIZE:
++        shadow_left_click(NULL, 0, 0, 0, 0);
++        /* fall through */
+     case WM_MOVE:
+         if (g_mouse_captured)
+             shadow_mouse_clip(hwnd);
+         break;
++    case WM_KEYDOWN:
++        if (!(lp & (1 << 30)) && GetFocus() == hwnd && wp != VK_F9 && wp != VK_F10 &&
++            wp != VK_F11 && wp != VK_LWIN && wp != VK_RWIN &&
++            GetKeyState(VK_LWIN) >= 0 && GetKeyState(VK_RWIN) >= 0)
++            recomp_bindings_note_title_key(wp == VK_UP);
++        break;
+     case WM_SYSKEYDOWN:
+         /* Alt+Enter, the usual Windows key for it: fullscreen and back. */
+         if (wp == VK_RETURN && (lp & (1 << 29)) && !(lp & (1 << 30))) {
+@@ -496,13 +607,19 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+             return 0;                   /* no beep for Alt+Enter */
+         break;
+     case WM_SETCURSOR:
+-        /* The game has no pointer; over a fullscreen picture it is in the
+-         * way, and with mouse look the pointer is not a pointer at all. */
+-        if ((g_shadow_fullscreen || g_mouse_captured) && LOWORD(lp) == HTCLIENT) {
++        /* Fullscreen menus still need a pointer. */
++        AcquireSRWLockShared(&g_menu_click_lock);
++        int menu_pointer = g_menu_cookie && GetTickCount64() <= g_menu_active_until;
++        ReleaseSRWLockShared(&g_menu_click_lock);
++        if ((g_mouse_captured || (g_shadow_fullscreen && !menu_pointer)) && LOWORD(lp) == HTCLIENT) {
+             SetCursor(NULL);
+             return TRUE;
+         }
+         break;
++    case SHADOW_WM_WINDOW_MODE:
++        if (wp != 0 && !recomp_config_bool("RECOMP_WINDOW_BACKGROUND", NULL, 0))
++            shadow_set_fullscreen(hwnd, wp == 2);
++        return g_shadow_fullscreen;
+     case WM_CLOSE:
+         /* This window is the game's display now, so closing it is the user
+          * quitting. (It used to hide, from when it sat beside the title's
+@@ -794,6 +911,7 @@ static HWND shadow_window(UINT width, UINT height)
+     cb.on_fullscreen = shadow_host_fullscreen;
+     cb.on_mouse_motion = shadow_host_mouse_motion;
+     cb.on_mouse_button = shadow_host_mouse_button;
++    cb.on_left_click = shadow_left_click;
+     /* The title's own name, out of its XBE certificate (UTF-8). */
+     g_shadow_host = host_window_open((int)width, (int)height, xbox_XbeTitleName(), &cb);
+     if (!g_shadow_host) {
+@@ -845,6 +963,22 @@ static int shadow_key_down(int key)
+ #define SHADOW_KEY_F11  HOST_KEY_F11
+ #endif
+ 
++/* A negative mode queries the window; otherwise request windowed (0) or
++ * fullscreen (1). Return the actual mode, or -1 without a host window. */
++int recomp_desktop_window_mode(int mode)
++{
++#ifdef _WIN32
++    return g_shadow_hwnd ? (int)SendMessageA(g_shadow_hwnd, SHADOW_WM_WINDOW_MODE,
++                                             mode < 0 ? 0 : (mode ? 2 : 1), 0) : -1;
++#else
++    if (!g_shadow_host)
++        return -1;
++    if (mode >= 0)
++        host_window_set_fullscreen(g_shadow_host, mode);
++    return host_window_is_fullscreen(g_shadow_host);
++#endif
++}
++
+ /* The surfaces the XDK sets as target and depth inside CreateDevice -- the
+  * frame buffer and the automatic depth buffer, 0 until seen -- and the host
+  * device's own depth surface (shadow_set_render_target). */
+diff --git a/src/host/CMakeLists.txt b/src/host/CMakeLists.txt
+index 2fafd92..7bc4056 100644
+--- a/src/host/CMakeLists.txt
++++ b/src/host/CMakeLists.txt
+@@ -16,6 +16,7 @@ target_link_libraries(xbox_host PUBLIC SDL3::SDL3)
+ target_link_libraries(xbox_host PRIVATE xbox_config)
+ # host_set_suspended (src/platform/host_main.h), set from Android's lifecycle.
+ target_link_libraries(xbox_host PRIVATE platform)
++target_link_libraries(xbox_host PRIVATE xbox_input)
+ find_package(Threads REQUIRED)
+ target_link_libraries(xbox_host PUBLIC Threads::Threads)
+ # No frameworks of its own: host_mac.c reaches AppKit through the Objective-C
+diff --git a/src/host/host.h b/src/host/host.h
+index 5f157b3..86ee7ec 100644
+--- a/src/host/host.h
++++ b/src/host/host.h
+@@ -77,6 +77,9 @@ typedef struct {
+      * loses the focus reports every button up. Main thread. */
+     void (*on_mouse_motion)(void *user, float dx, float dy);
+     void (*on_mouse_button)(void *user, int button, int down);
++    /* A focused left click with a free cursor, in drawable pixels. A zero
++     * size cancels pending input on loss of focus or a drawable resize. */
++    void (*on_left_click)(void *user, float x, float y, int width, int height);
+     void *user;
+ } host_window_callbacks;
+ 
+diff --git a/src/host/host_sdl.c b/src/host/host_sdl.c
+index 31484b5..d4a7a6a 100644
+--- a/src/host/host_sdl.c
++++ b/src/host/host_sdl.c
+@@ -3,6 +3,7 @@
+  */
+ #include "host.h"
+ #include "host_mac.h"
++#include "input_bindings.h"
+ #include "recomp_config.h"                /* recomp_window_fit */
+ #include "recomp_icon.h"                  /* the window icon */
+ #include "rhi.h"                          /* RhiNativeWindow */
+@@ -263,6 +264,7 @@ static int start_video(int background)
+         fprintf(stderr, "[HOST] SDL video failed to start: %s\n", SDL_GetError());
+         return 0;
+     }
++    recomp_bindings_refresh_keyboard_layout();
+ #ifdef __ANDROID__
+     SDL_AddEventWatch(app_lifecycle, NULL);
+ #endif
+@@ -678,12 +680,19 @@ static void dispatch_event(const SDL_Event *e)
+         window_closed(w);
+         break;
+     case SDL_EVENT_WINDOW_FOCUS_GAINED:
+-        if (e->window.windowID == w->id)
++        if (e->window.windowID == w->id) {
++            recomp_bindings_refresh_keyboard_layout();
+             SDL_SetAtomicInt(&w->focus, 1);
++        }
++        break;
++    case SDL_EVENT_KEYMAP_CHANGED:
++        recomp_bindings_refresh_keyboard_layout();
+         break;
+     case SDL_EVENT_WINDOW_FOCUS_LOST:
+         if (e->window.windowID == w->id) {
+             SDL_SetAtomicInt(&w->focus, 0);
++            if (w->cb.on_left_click)
++                w->cb.on_left_click(w->cb.user, 0, 0, 0, 0);
+             /* Their releases go to whatever has the focus now. */
+             if (w->cb.on_mouse_button) {
+                 int b;
+@@ -702,8 +711,19 @@ static void dispatch_event(const SDL_Event *e)
+         break;
+     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+     case SDL_EVENT_MOUSE_BUTTON_UP:
+-        if (e->button.windowID == w->id && w->cb.on_mouse_button)
+-            w->cb.on_mouse_button(w->cb.user, e->button.button, e->button.down ? 1 : 0);
++        if (e->button.windowID == w->id) {
++            if (e->button.down && e->button.button == SDL_BUTTON_LEFT && w->cb.on_left_click &&
++                SDL_GetAtomicInt(&w->focus) && !SDL_GetWindowRelativeMouseMode(w->sdl)) {
++                int w_points, h_points, w_pixels, h_pixels;
++
++                if (SDL_GetWindowSize(w->sdl, &w_points, &h_points) && w_points > 0 && h_points > 0 &&
++                    SDL_GetWindowSizeInPixels(w->sdl, &w_pixels, &h_pixels))
++                    w->cb.on_left_click(w->cb.user, e->button.x * w_pixels / w_points,
++                                        e->button.y * h_pixels / h_points, w_pixels, h_pixels);
++            }
++            if (w->cb.on_mouse_button)
++                w->cb.on_mouse_button(w->cb.user, e->button.button, e->button.down ? 1 : 0);
++        }
+         break;
+     case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+     case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+@@ -720,13 +740,19 @@ static void dispatch_event(const SDL_Event *e)
+         }
+         break;
+     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+-        if (e->window.windowID == w->id && w->cb.on_resize && e->window.data1 > 0 &&
+-            e->window.data2 > 0)
+-            w->cb.on_resize(w->cb.user, e->window.data1, e->window.data2);
++        if (e->window.windowID == w->id) {
++            if (w->cb.on_left_click)
++                w->cb.on_left_click(w->cb.user, 0, 0, 0, 0);
++            if (w->cb.on_resize && e->window.data1 > 0 && e->window.data2 > 0)
++                w->cb.on_resize(w->cb.user, e->window.data1, e->window.data2);
++        }
+         break;
+     case SDL_EVENT_KEY_DOWN:
+         if (e->key.repeat || e->key.windowID != w->id)
+             break;
++        if (SDL_GetAtomicInt(&w->focus) && !(e->key.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) &&
++            e->key.key != SDLK_F9 && e->key.key != SDLK_F10 && e->key.key != SDLK_F11)
++            recomp_bindings_note_title_key(e->key.scancode == SDL_SCANCODE_UP);
+         if (e->key.key == SDLK_RETURN && (e->key.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+             window_op op;
+ 
+diff --git a/src/input/input_bindings.c b/src/input/input_bindings.c
+index d72aba9..66d9a86 100644
+--- a/src/input/input_bindings.c
++++ b/src/input/input_bindings.c
+@@ -174,6 +174,9 @@ static Controller g_ctl[PORTS];
+ static char g_path[520];
+ static int g_have_path;
+ static int g_ready;
++static volatile long g_last_pad[PORTS];
++static volatile long g_title_key_generation;
++static volatile long g_dialogue_key_generation;
+ 
+ /* ---- names -> codes ---------------------------------------------------- */
+ 
+@@ -796,12 +799,27 @@ static unsigned long long g_key_state_at;
+  * reads the keyboard whatever is in front -- so a background run's window,
+  * which never takes the focus, never hears a key. The config's names are
+  * Windows virtual-key codes, so they are translated here. */
++static SDL_AtomicInt g_letter_scancodes[26];
++
++void recomp_bindings_refresh_keyboard_layout(void)
++{
++    int i;
++
++    /* SDL's layout lookup is not thread-safe. The SDL host publishes the
++     * result to title threads, which only read the cached scancodes. */
++    for (i = 0; i < 26; i++) {
++        SDL_Keymod mod;
++        SDL_Scancode sc = SDL_GetScancodeFromKey((SDL_Keycode)(SDLK_A + i), &mod);
++        SDL_SetAtomicInt(&g_letter_scancodes[i], mod == SDL_KMOD_NONE ? sc : SDL_SCANCODE_UNKNOWN);
++    }
++}
++
+ static SDL_Scancode vk_scancode(int vk, SDL_Scancode *second)
+ {
+     static const struct { unsigned char vk; SDL_Scancode sc; } MAP[] = {
+         { 0x26, SDL_SCANCODE_UP }, { 0x28, SDL_SCANCODE_DOWN },
+         { 0x25, SDL_SCANCODE_LEFT }, { 0x27, SDL_SCANCODE_RIGHT },
+-        { 0x0D, SDL_SCANCODE_RETURN }, { 0x08, SDL_SCANCODE_BACKSPACE },
++        { 0x08, SDL_SCANCODE_BACKSPACE },
+         { 0x20, SDL_SCANCODE_SPACE }, { 0x09, SDL_SCANCODE_TAB },
+         { 0x1B, SDL_SCANCODE_ESCAPE }, { 0xA0, SDL_SCANCODE_LSHIFT },
+         { 0xA1, SDL_SCANCODE_RSHIFT }, { 0xA2, SDL_SCANCODE_LCTRL },
+@@ -827,8 +845,10 @@ static SDL_Scancode vk_scancode(int vk, SDL_Scancode *second)
+     size_t i;
+ 
+     *second = SDL_SCANCODE_UNKNOWN;
+-    if (vk >= 'A' && vk <= 'Z')
+-        return (SDL_Scancode)(SDL_SCANCODE_A + (vk - 'A'));
++    if (vk >= 'A' && vk <= 'Z') {
++        int sc = SDL_GetAtomicInt(&g_letter_scancodes[vk - 'A']);
++        return (SDL_Scancode)(sc != SDL_SCANCODE_UNKNOWN ? sc : SDL_SCANCODE_A + (vk - 'A'));
++    }
+     if (vk >= '1' && vk <= '9')
+         return (SDL_Scancode)(SDL_SCANCODE_1 + (vk - '1'));
+     if (vk == '0')
+@@ -836,6 +856,7 @@ static SDL_Scancode vk_scancode(int vk, SDL_Scancode *second)
+     if (vk >= 0x70 && vk <= 0x7B)                       /* F1..F12 */
+         return (SDL_Scancode)(SDL_SCANCODE_F1 + (vk - 0x70));
+     /* Either side, as GetAsyncKeyState answers for the generic codes. */
++    if (vk == 0x0D) { *second = SDL_SCANCODE_KP_ENTER; return SDL_SCANCODE_RETURN; }
+     if (vk == 0x10) { *second = SDL_SCANCODE_RSHIFT; return SDL_SCANCODE_LSHIFT; }
+     if (vk == 0x11) { *second = SDL_SCANCODE_RCTRL;  return SDL_SCANCODE_LCTRL; }
+     if (vk == 0x12) { *second = SDL_SCANCODE_RALT;   return SDL_SCANCODE_LALT; }
+@@ -882,6 +903,125 @@ static void key_cache_tick(void)
+     }
+ }
+ 
++static int last_input_from_pad(unsigned port)
++{
++#if defined(_WIN32)
++    return InterlockedCompareExchange(&g_last_pad[port], 0, 0) != 0;
++#else
++    return __atomic_load_n(&g_last_pad[port], __ATOMIC_RELAXED) != 0;
++#endif
++}
++
++static void note_input_source(unsigned port, int pad)
++{
++    if (last_input_from_pad(port) == pad)
++        return;
++#if defined(_WIN32)
++    InterlockedExchange(&g_last_pad[port], pad);
++#else
++    __atomic_store_n(&g_last_pad[port], pad, __ATOMIC_RELAXED);
++#endif
++}
++
++/* A host window posts only a focused, non-repeating key down. The title
++ * snapshots the generation on entry, so earlier screens cannot feed it. */
++void recomp_bindings_note_title_key(int is_up)
++{
++    /* Up still reaches the game's original dialogue-back action. */
++#if defined(_WIN32)
++    InterlockedIncrement(&g_title_key_generation);
++    if (!is_up) InterlockedIncrement(&g_dialogue_key_generation);
++#else
++    __atomic_add_fetch(&g_title_key_generation, 1, __ATOMIC_RELAXED);
++    if (!is_up) __atomic_add_fetch(&g_dialogue_key_generation, 1, __ATOMIC_RELAXED);
++#endif
++    note_input_source(0, 0);
++}
++
++uint32_t recomp_bindings_title_key_generation(void)
++{
++#if defined(_WIN32)
++    return (uint32_t)InterlockedCompareExchange(&g_title_key_generation, 0, 0);
++#else
++    return (uint32_t)__atomic_load_n(&g_title_key_generation, __ATOMIC_RELAXED);
++#endif
++}
++
++uint32_t recomp_bindings_dialogue_key_generation(void)
++{
++#if defined(_WIN32)
++    return (uint32_t)InterlockedCompareExchange(&g_dialogue_key_generation, 0, 0);
++#else
++    return (uint32_t)__atomic_load_n(&g_dialogue_key_generation, __ATOMIC_RELAXED);
++#endif
++}
++
++int recomp_bindings_uses_keyboard(unsigned port)
++{
++    recomp_bindings_init();
++    return port < PORTS && g_ctl[port].has_key && !last_input_from_pad(port);
++}
++
++int recomp_bindings_keyboard_label(unsigned port, const char *control, char *out, size_t size)
++{
++    recomp_bindings_init();
++    if (port >= PORTS || !size)
++        return 0;
++    int index = control_index(control);
++    if (index < 0)
++        return 0;
++    const Binding *binding = &g_ctl[port].bind[index];
++    for (unsigned s = 0; s < binding->count; s++) {
++        int key = binding->src[s].arg;
++        if (binding->src[s].kind != SRC_KEY)
++            continue;
++        if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9'))
++            return snprintf(out, size, "%c", key) == 1 && size > 1;
++        const char *name = key == 0x0d ? "Enter" :
++                           key == 0x1b ? "Esc" : key == 0x20 ? "Space" : NULL;
++        for (size_t i = 0; !name && i < sizeof KEYS / sizeof KEYS[0]; i++)
++            if (KEYS[i].vk == key)
++                name = KEYS[i].name;
++        if (name) {
++            int written = snprintf(out, size, "%s", name);
++            return written >= 0 && (size_t)written < size;
++        }
++    }
++    return 0;
++}
++
++static int enter_is_host_shortcut(KeyCache *kc)
++{
++#if defined(_WIN32)
++    return key_down(kc, VK_MENU) || key_down(kc, VK_LWIN) || key_down(kc, VK_RWIN);
++#else
++    (void)kc;
++    return (SDL_GetModState() & (SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0;
++#endif
++}
++
++unsigned recomp_bindings_menu_keys(void)
++{
++    recomp_bindings_init();
++    if (!g_ctl[0].has_key)
++        return 0;
++#if defined(_WIN32)
++    DWORD pid = 0;
++    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
++    if (pid != GetCurrentProcessId())
++        return 0;
++#endif
++    KeyCache kc = {0};
++    key_cache_tick();
++    unsigned keys = (key_down(&kc, 0x20) || (key_down(&kc, 0x0d) && !enter_is_host_shortcut(&kc)))
++        ? RECOMP_MENU_ENTER : 0u;
++    if (key_down(&kc, 0x1b))
++        keys |= RECOMP_MENU_ESCAPE;
++    if (keys)
++        note_input_source(0, 0);
++    return keys;
++}
++
+ /* ---- the mouse --------------------------------------------------------- */
+ 
+ /* The window's thread writes these and guest threads read them. */
+@@ -1042,7 +1182,7 @@ static int source_magnitude(const Source *s, KeyCache *kc,
+ {
+     switch (s->kind) {
+     case SRC_KEY:
+-        return key_down(kc, s->arg) ? 255 : 0;
++        return key_down(kc, s->arg) && (s->arg != 0x0d || !enter_is_host_shortcut(kc)) ? 255 : 0;
+     case SRC_MOUSE:
+         return (g_mouse_held & (1L << s->arg)) ? 255 : 0;
+     case SRC_PAD_BUTTON:
+@@ -1103,7 +1243,7 @@ int recomp_bindings_sample(unsigned port, XBOX_GAMEPAD *out)
+     Controller *c;
+     KeyCache kc;
+     RecompPadState pad;
+-    int have_pad = 0, i;
++    int have_pad = 0, active_keyboard = 0, active_pad = 0, i;
+     int axis[4] = { 0, 0, 0, 0 };
+ 
+     if (!out)
+@@ -1133,6 +1273,13 @@ int recomp_bindings_sample(unsigned port, XBOX_GAMEPAD *out)
+         for (s = 0; s < c->bind[i].count; s++) {
+             int m = source_magnitude(&c->bind[i].src[s], &kc, &pad, have_pad,
+                                      c->deadzone);
++            if (m >= 64) {
++                unsigned char kind = c->bind[i].src[s].kind;
++                if (kind == SRC_KEY || kind == SRC_MOUSE)
++                    active_keyboard = 1;
++                else
++                    active_pad = 1;
++            }
+             if (m > mag)
+                 mag = m;
+         }
+@@ -1153,6 +1300,8 @@ int recomp_bindings_sample(unsigned port, XBOX_GAMEPAD *out)
+             break;
+         }
+     }
++    if (active_keyboard != active_pad)
++        note_input_source(port, active_pad);
+     for (i = 0; i < 4; i++) {
+         long v;
+         if (axis[i] > 255)  axis[i] = 255;
+diff --git a/src/input/input_bindings.h b/src/input/input_bindings.h
+index e7dd074..81d2f1c 100644
+--- a/src/input/input_bindings.h
++++ b/src/input/input_bindings.h
+@@ -16,6 +16,8 @@
+ #ifndef XBOXRECOMP_INPUT_BINDINGS_H
+ #define XBOXRECOMP_INPUT_BINDINGS_H
+ 
++#include <stddef.h>
++#include <stdint.h>
+ #include "xinput_xbox.h"
+ 
+ #ifdef __cplusplus
+@@ -45,6 +47,22 @@ unsigned recomp_bindings_present_mask(void);
+  * the port has no device. */
+ int recomp_bindings_sample(unsigned port, XBOX_GAMEPAD *out);
+ 
++/* Presentation follows the last active source on this port. A keyboard
++ * label is the first configured key for the named Xbox control. */
++int recomp_bindings_uses_keyboard(unsigned port);
++int recomp_bindings_keyboard_label(unsigned port, const char *control, char *out, size_t size);
++
++enum { RECOMP_MENU_ENTER = 1, RECOMP_MENU_ESCAPE = 2 };
++unsigned recomp_bindings_menu_keys(void);
++void recomp_bindings_note_title_key(int is_up);
++uint32_t recomp_bindings_title_key_generation(void);
++uint32_t recomp_bindings_dialogue_key_generation(void);
++
++#if !defined(_WIN32)
++/* SDL main thread only: refresh letter bindings after a keyboard layout change. */
++void recomp_bindings_refresh_keyboard_layout(void);
++#endif
++
+ /* Rumble on the pad this port reads, 0..65535 per motor as XInputSetState
+  * takes it. Nothing happens for a keyboard port or a pad without motors. */
+ void recomp_bindings_rumble(unsigned port, unsigned short low, unsigned short high);

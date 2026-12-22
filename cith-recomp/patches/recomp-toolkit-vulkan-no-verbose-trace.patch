@@ -1,0 +1,122 @@
+diff --git a/src/d3d/rhi_vulkan.c b/src/d3d/rhi_vulkan.c
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -1108,20 +1108,6 @@
+     return v && *v && strcmp(v, "0") != 0;
+ }
+ 
+-/* RECOMP_VK_TRACE=1: every image, upload and sampler as it is made, for
+- * telling a format or sampling difference from a drawing one when a
+- * replay differs between backends. The first 400 lines, or as many as a
+- * number larger than 1 says. */
+-static int trace_on(void)
+-{
+-    static int limit = -1, lines;
+-    if (limit < 0) {
+-        const char *v = getenv("RECOMP_VK_TRACE");
+-        limit = !env_on("RECOMP_VK_TRACE") ? 0 : atoi(v) > 1 ? atoi(v) : 400;
+-    }
+-    return lines++ < limit;
+-}
+-
+ static int has_instance_ext(const char *name)
+ {
+     uint32_t n = 0, i;
+@@ -2338,10 +2324,6 @@
+                 v_image_update(img, i, NULL, initial[i].data, initial[i].row_pitch,
+                                initial[i].slice_pitch);
+     }
+-    if (trace_on())
+-        fprintf(stderr, "[VKTRACE] image %p %ux%ux%u mips %u fmt %u samples %u bind 0x%X%s\n",
+-                (void *)img, d->width, d->height, img->desc.depth, img->desc.mip_levels,
+-                (unsigned)d->format, img->desc.samples, d->bind, d->cube ? " cube" : "");
+     return img;
+ }
+ 
+@@ -2398,9 +2380,6 @@
+ 
+     if (img->swapchain || !data)
+         return;
+-    if (trace_on())
+-        fprintf(stderr, "[VKTRACE] update %p sub %u box %s pitch %u slice %u\n", (void *)img, sub,
+-                box ? "yes" : "no", row_pitch, slice_pitch);
+     layer = img->desc.type == RHI_IMAGE_3D ? 0 : sub / mips;
+     w = img->desc.width >> mip;  if (!w) w = 1;
+     h = img->desc.height >> mip; if (!h) h = 1;
+@@ -2769,9 +2748,6 @@
+ {
+     if (!v || v->kind != RHI_VIEW_RENDER_TARGET)
+         return;
+-    if (trace_on())
+-        fprintf(stderr, "[VKTRACE] clear color %p (%s) %.3f %.3f %.3f %.3f\n", (void *)v,
+-                V.rt_color == v ? "bound" : "not bound", rgba[0], rgba[1], rgba[2], rgba[3]);
+     if (clear_in_scope(v, VK_IMAGE_ASPECT_COLOR_BIT, rgba, 0.0f, 0))
+         return;
+     clear_image(v->image, v->base_mip, 1, v->base_layer, v->layers ? v->layers : 1,
+@@ -3203,10 +3179,6 @@
+         free(s);
+         return NULL;
+     }
+-    if (trace_on())
+-        fprintf(stderr, "[VKTRACE] sampler filter 0x%X address %u/%u/%u bias %.2f lod %.1f..%.1f\n",
+-                d->filter, d->address_u, d->address_v, d->address_w, d->mip_lod_bias,
+-                d->min_lod, d->max_lod);
+     return s;
+ }
+ 
+@@ -3512,9 +3484,6 @@
+             changed = 1;
+         }
+     }
+-    if (trace_on())
+-        fprintf(stderr, "[VKTRACE] link vs %llu ps %llu: %s\n", (unsigned long long)vs->id,
+-                (unsigned long long)ps->id, changed ? "pixel inputs moved" : "already agree");
+     if (!changed) {
+         free(code);
+         return VK_NULL_HANDLE;          /* the pixel shader's own module will do */
+@@ -3626,9 +3595,6 @@
+                 loc = vs->in[k].location;
+                 break;
+             }
+-        if (trace_on())
+-            fprintf(stderr, "[VKTRACE] pipeline input %s%u slot %u fmt %u offset %u -> location %d\n",
+-                    sem, idx, e->slot, (unsigned)e->format, off, (int)loc);
+         if (loc == 0xFFFFFFFFu)
+             continue;                   /* D3D11 lets a layout carry what the shader ignores */
+         va[nva].location = loc;
+@@ -3818,12 +3784,6 @@
+             uint32_t slot = r->binding - (stage ? RHI_VK_PS_UNIFORM_BASE : RHI_VK_VS_UNIFORM_BASE);
+             if (!ubo_range(slot < MAX_UBO ? V.ubo[stage][slot] : NULL, r->block_size, &bi[n]))
+                 return 0;
+-            if (trace_on()) {
+-                RhiBuffer *ub = slot < MAX_UBO ? V.ubo[stage][slot] : NULL;
+-                fprintf(stderr, "[VKTRACE] draw binds %s b%u: %s size %u, shader declares %u\n",
+-                        stage ? "pixel" : "vertex", slot, ub ? "buffer" : "NONE",
+-                        ub ? ub->desc.size : 0, r->block_size);
+-            }
+             w[n].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+             w[n].pBufferInfo = &bi[n];
+         } else if (r->kind == 2) {
+@@ -3834,11 +3794,6 @@
+             if (v && ((V.rt_color && v->image == V.rt_color->image) ||
+                       (V.rt_depth && v->image == V.rt_depth->image)))
+                 v = NULL;
+-            if (trace_on())
+-                fprintf(stderr, "[VKTRACE] draw binds t%u: %s image %p %ux%u fmt %u\n", slot,
+-                        !v ? "NULL" : view_fits(v, r) ? "view" : "MISFIT", v ? (void *)v->image : NULL,
+-                        v ? v->image->desc.width : 0, v ? v->image->desc.height : 0,
+-                        v ? (unsigned)v->image->desc.format : 0);
+             if (!view_fits(v, r))
+                 v = dummy_for(r);
+             if (!v)
+@@ -3852,10 +3807,6 @@
+             uint32_t slot = r->binding - RHI_VK_SAMPLER_BASE;
+             RhiSampler *s = slot < MAX_TEX ? V.smp[slot] : NULL;
+             ii[n].sampler = s ? s->s : V.default_sampler;
+-            if (trace_on())
+-                fprintf(stderr, "[VKTRACE] draw binds sampler s%u: %s filter 0x%X address %u/%u\n",
+-                        slot, s ? "bound" : "DEFAULT", s ? s->d.filter : 0x15u,
+-                        s ? s->d.address_u : 3u, s ? s->d.address_v : 3u);
+             ii[n].imageView = VK_NULL_HANDLE;
+             ii[n].imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+             w[n].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;

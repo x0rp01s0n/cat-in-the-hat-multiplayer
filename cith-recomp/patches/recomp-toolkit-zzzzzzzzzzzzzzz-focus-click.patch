@@ -1,0 +1,97 @@
+--- a/src/input/input_bindings.h
++++ b/src/input/input_bindings.h
+@@ -96,6 +96,10 @@
+  * mouse look is on. */
+ void recomp_mouse_move(float dx, float dy);
+ void recomp_mouse_button(int button, int down);
++/* The window gained (1) or lost (0) the focus. A button pressed right after
++ * the focus came back is the click that brought the window forward, not a
++ * game input: it stays up until it is released. */
++void recomp_mouse_focus(int focused);
+ /* The window lost the focus or the pointer: every button up, and motion
+  * not yet read is dropped, so nothing is left held or moving. */
+ void recomp_mouse_release(void);
+--- a/src/input/input_bindings.c
++++ b/src/input/input_bindings.c
+@@ -1076,6 +1076,9 @@
+ static volatile long g_mouse_dx, g_mouse_dy;   /* not yet read */
+ static volatile long g_mouse_held;             /* bit per RECOMP_MOUSE_* */
+ static volatile unsigned long long g_mouse_suppress_until;
++static volatile unsigned long long g_mouse_focus_ms;  /* when the focus came back */
++static volatile long g_mouse_swallowed;        /* focus clicks, until released */
++#define FOCUS_CLICK_MS 300ull
+ 
+ void recomp_bindings_suppress_mouse(int duration_ms)
+ {
+@@ -1104,10 +1107,29 @@
+ {
+     if (button < 0 || button >= RECOMP_MOUSE_BUTTONS)
+         return;
+-    if (down)
+-        MOUSE_OR(&g_mouse_held, 1L << button);
+-    else
++    if (down) {
++        unsigned long long focus = g_mouse_focus_ms;
++        if (focus && now_ms() - focus < FOCUS_CLICK_MS) {
++            MOUSE_OR(&g_mouse_swallowed, 1L << button);
++            return;
++        }
++        if (!(g_mouse_swallowed & (1L << button)))
++            MOUSE_OR(&g_mouse_held, 1L << button);
++    } else {
++        MOUSE_AND(&g_mouse_swallowed, ~(1L << button));
+         MOUSE_AND(&g_mouse_held, ~(1L << button));
++    }
++}
++
++void recomp_mouse_focus(int focused)
++{
++    if (focused) {
++        g_mouse_focus_ms = now_ms();
++    } else {
++        g_mouse_focus_ms = 0;
++        MOUSE_AND(&g_mouse_swallowed, 0);
++        MOUSE_AND(&g_mouse_held, 0);
++    }
+ }
+ 
+ void recomp_mouse_release(void)
+--- a/src/host/host_sdl.c
++++ b/src/host/host_sdl.c
+@@ -720,6 +720,7 @@
+     case SDL_EVENT_WINDOW_FOCUS_GAINED:
+         if (e->window.windowID == w->id) {
+             recomp_bindings_refresh_keyboard_layout();
++            recomp_mouse_focus(1);
+             SDL_SetAtomicInt(&w->focus, 1);
+         }
+         break;
+@@ -729,6 +730,7 @@
+     case SDL_EVENT_WINDOW_FOCUS_LOST:
+         if (e->window.windowID == w->id) {
+             SDL_SetAtomicInt(&w->focus, 0);
++            recomp_mouse_focus(0);
+             if (w->cb.on_left_click)
+                 w->cb.on_left_click(w->cb.user, 0, 0, 0, 0);
+             if (w->cb.on_left_drag)
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -687,11 +687,16 @@
+          * front: on the click, if it lands in the window (shadow_mouse_button)
+          * -- one on the title bar is someone moving the window. */
+         if (LOWORD(wp) == WA_INACTIVE) {
++            recomp_mouse_focus(0);
+             shadow_left_click(NULL, 0, 0, 0, 0);
+             shadow_left_drag(NULL, 0, 0, 0, 0, 0);
+             shadow_mouse_capture(hwnd, 0);
+-        } else if (LOWORD(wp) == WA_ACTIVE && !HIWORD(wp))   /* not minimised */
+-            shadow_mouse_capture(hwnd, 1);
++        } else {
++            /* WA_CLICKACTIVE's click is the one that brought the window up. */
++            recomp_mouse_focus(1);
++            if (LOWORD(wp) == WA_ACTIVE && !HIWORD(wp))   /* not minimised */
++                shadow_mouse_capture(hwnd, 1);
++        }
+         break;
+     case WM_CANCELMODE:
+     case WM_CAPTURECHANGED:

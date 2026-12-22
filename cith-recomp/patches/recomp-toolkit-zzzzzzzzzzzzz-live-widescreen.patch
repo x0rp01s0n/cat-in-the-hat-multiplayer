@@ -1,0 +1,51 @@
+--- a/src/d3d/d3d8_xbox.h
++++ b/src/d3d/d3d8_xbox.h
+@@ -1245,6 +1245,12 @@
+  * widescreen, nothing. */
+ void xbox_D3D8SetWideFrames(BOOL wide);
+ 
++/* The widescreen setting changed while the title runs (an in-game display
++ * menu): frames are presented at 16:9 or 4:3 from the next one on, and the
++ * Hor+ factor (xbox_D3D8ClaimHorPlus) is resolved again from the setting,
++ * which the caller has already updated (RECOMP_WIDESCREEN). */
++void xbox_D3D8SetWidescreenLive(BOOL on);
++
+ /* The same choice made by the renderer, for a title whose 2D screens draw
+  * nothing in perspective: a frame is shown at 16:9 if the frame before it
+  * drew anything onto the screen through a perspective projection (or a
+--- a/src/d3d/d3d8_display.c
++++ b/src/d3d/d3d8_display.c
+@@ -160,6 +160,19 @@
+  * the frame in hand has drawn anything in perspective onto the screen. */
+ static int g_auto_wide, g_frame_drew_3d;
+ 
++void d3d8_vsh_wide_invalidate(void);
++
++void xbox_D3D8SetWidescreenLive(BOOL on)
++{
++    (void)d3d8_display_policy();
++    g_policy.widescreen = on ? 1 : 0;
++    if (!on) {
++        g_title_said = 1;
++        g_title_says_narrow = g_title_narrow = 1;
++    }
++    d3d8_vsh_wide_invalidate();
++}
++
+ void xbox_D3D8SetWideFramesAuto(BOOL on)
+ {
+     g_auto_wide = on ? 1 : 0;
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -1734,6 +1734,11 @@
+     return &copy.c[0][0];
+ }
+ 
++void d3d8_vsh_wide_invalidate(void)
++{
++    g_wide_resolved = 0;
++}
++
+ float xbox_D3D8ClaimHorPlus(void)
+ {
+     float factor;

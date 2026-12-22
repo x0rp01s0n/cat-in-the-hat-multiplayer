@@ -1,0 +1,54 @@
+--- a/src/d3d/d3d8_shaders.c
++++ b/src/d3d/d3d8_shaders.c
+@@ -50,6 +50,7 @@
+     "    float4x4 WorldViewInvTranspose;\n" /* inverse-transpose(world*view), for camera-space normals */
+     "    float4x4 TexMat[4];\n"             /* per-stage texture matrices */
+     "    uint4    TexCoordIndex;\n"         /* per-stage D3DTSS_TEXCOORDINDEX (TCI + set select) */
++    "    float4   CurrentDiffuse;\n"       /* NV2A current vertex attribute v3 */
+     "};\n"
+     "\n"
+     "cbuffer LightingCB : register(b1) {\n"
+@@ -186,7 +187,7 @@
+     "        o.tex1 = input.tex1;\n"
+     "        o.tex2 = input.tex2;\n"
+     "        o.tex3 = input.tex3;\n"
+-    "        o.diffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : float4(1,1,1,1);\n"
++    "        o.diffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : CurrentDiffuse;\n"
+     "        if (Flags & FLAG_HAS_SPECULAR) o.specular = input.specular.bgra;\n"
+     "        return o;\n"
+     "    }\n"
+@@ -198,7 +199,7 @@
+     "    float3 nrmCam = float3(0, 0, 1);\n"
+     "\n"
+     "    // Vertex colors\n"
+-    "    float4 vertDiffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : float4(1,1,1,1);\n"
++    "    float4 vertDiffuse = (Flags & FLAG_HAS_DIFFUSE) ? input.diffuse.bgra : CurrentDiffuse;\n"
+     "    float4 vertSpecular = float4(0,0,0,0);\n"
+     "    if (Flags & FLAG_HAS_SPECULAR) vertSpecular = input.specular.bgra;\n"
+     "\n"
+@@ -682,6 +683,7 @@
+     float world_view_inv_transpose[16]; /* inverse-transpose(World*View) */
+     float tex_mat[4][16];        /* per-stage texture matrices (column-major) */
+     UINT  texcoord_index[4];     /* per-stage D3DTSS_TEXCOORDINDEX */
++    float current_diffuse[4];    /* RGBA, already unpacked by SetVertexDataColor */
+ } VSTransformConstants;
+ 
+ /* VS lighting constant buffer layout (must match HLSL LightingCB) */
+@@ -1101,7 +1103,16 @@
+             }
+         }
+ 
+-        if (fvf & D3DFVF_DIFFUSE) cb->flags |= 0x02;
++        if (fvf & D3DFVF_DIFFUSE) {
++            cb->flags |= 0x02;
++        } else {
++            /* An omitted diffuse stream reads the current NV2A v3 color.
++             * SetVertexDataColor can change it between draws with the same FVF. */
++            d3d8_vsh_get_vertex_data(3, cb->current_diffuse);
++            /* Keep the existing opacity for colorless FVF draws: the PAL
++             * loading glyphs set v3 alpha to one byte, not full opacity. */
++            cb->current_diffuse[3] = 1.0f;
++        }
+         if (fvf & D3DFVF_SPECULAR) cb->flags |= 0x04;
+         if (fvf & D3DFVF_NORMAL) cb->flags |= 0x08;
+         if (rs && rs[D3DRS_LIGHTING]) cb->flags |= 0x10;

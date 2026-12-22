@@ -1,0 +1,30 @@
+diff --git a/src/hle/hle_dsound_3d.c b/src/hle/hle_dsound_3d.c
+--- a/src/hle/hle_dsound_3d.c
++++ b/src/hle/hle_dsound_3d.c
+@@ -1077,6 +1077,26 @@ HLE_EXPORT(IDirectSoundStream_SetMixBinVolumes_8)
+     mixbins(HLE_ARG(0), HLE_ARG(1), 0);
+     PASS(IDirectSoundStream_SetMixBinVolumes_8);
+ }
++
++/* The PAL XDK's public stream methods tail-jump here without adjusting
++ * the interface pointer. Unlike the public thunks, these have a RET 8. */
++HLE_ORIGINAL(CDirectSoundStream_SetMixBins);
++HLE_EXPORT(CDirectSoundStream_SetMixBins)
++{
++    uint32_t stream = HLE_ARG(0), bins = HLE_ARG(1);
++    HLE_CALL_ORIGINAL(CDirectSoundStream_SetMixBins);
++    if ((int32_t)g_eax >= 0)
++        mixbins(stream, bins, 1);
++}
++
++HLE_ORIGINAL(CDirectSoundStream_SetMixBinVolumes_8);
++HLE_EXPORT(CDirectSoundStream_SetMixBinVolumes_8)
++{
++    uint32_t stream = HLE_ARG(0), bins = HLE_ARG(1);
++    HLE_CALL_ORIGINAL(CDirectSoundStream_SetMixBinVolumes_8);
++    if ((int32_t)g_eax >= 0)
++        mixbins(stream, bins, 0);
++}
+ 
+ /* Streams have no rate model of their own to change (hle_dsound_stream.c
+  * plays them at their format's rate), so their frequency is kept here and

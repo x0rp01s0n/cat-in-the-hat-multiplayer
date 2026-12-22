@@ -1,0 +1,15 @@
+{
+  "xbe_sha256": "4bb4fd96028c5d982cc1f08f469f9c456c5a107aed0db5fb7c54dd4728bdae73",
+  "symbols": [
+    {
+      "name": "CatTraversalBubbleEnter",
+      "address": "0x000C91F0",
+      "note": "The original trigger call at 0x00014E67 enters state 5; the same routine references the cHugeBub texture."
+    },
+    {
+      "name": "CatTraversalBubbleUpdate",
+      "address": "0x00080880",
+      "note": "The original state-5 registration passes this movement callback at 0x00080D71."
+    }
+  ]
+}

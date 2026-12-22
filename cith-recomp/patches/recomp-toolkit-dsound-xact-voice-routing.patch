@@ -1,0 +1,1229 @@
+diff --git a/src/apu/apu.h b/src/apu/apu.h
+index b49ddda..9aefb41 100644
+--- a/src/apu/apu.h
++++ b/src/apu/apu.h
+@@ -33,6 +33,18 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size);
+ /* MMIO write to APU register space (addr is offset from 0xFE800000). */
+ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size);
+ 
++#define MCPX_APU_HRIR_TAPS 31
++typedef struct McpxApuHrtfSnapshot {
++    int8_t taps[2][MCPX_APU_HRIR_TAPS]; /* Left, right; signed Q1.7. */
++    int16_t itd_512;                   /* At 48 kHz; positive delays left. */
++} McpxApuHrtfSnapshot;
++
++/* Copy the last uploaded HRIR selected by this hardware voice, before playback
++ * normalization. Returns 0 and leaves out untouched if no snapshot is ready.
++ * The caller must keep d alive until the call returns. */
++int mcpx_apu_copy_voice_hrtf(const MCPXAPUState *d, uint32_t voice,
++                            McpxApuHrtfSnapshot *out);
++
+ /* Nonzero while the APU's interrupt line is asserted (ISTS.GINTSTS). Hand it
+  * to the kernel with xbox_SetApuInterruptSource() so the timer thread raises
+  * the title's APU ISR (vector 6); nothing else delivers it. */
+diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
+index a7b2fdf..8ec0170 100644
+--- a/src/apu/apu_state.h
++++ b/src/apu/apu_state.h
+@@ -24,6 +24,7 @@
+ #include "apu_shim.h"
+ #include "apu_regs.h"
+ #include "apu_debug.h"
++#include "apu.h"
+ 
+ /* ============================================================
+  * DSP CPU registers
+@@ -192,6 +193,12 @@ struct MCPXAPUState {
+     MCPXAPUGPState gp;
+     MCPXAPUEPState ep;
+ 
++    uint16_t hrtf_uploaded_words[HRTF_ENTRY_COUNT];
++    struct McpxApuPublishedHrtf {
++        volatile LONG sequence;
++        volatile LONG words[sizeof(McpxApuHrtfSnapshot) / sizeof(LONG)];
++    } hrtf_selected[MCPX_HW_MAX_3D_VOICES];
++
+     uint32_t regs[0x20000];
+ 
+     int ep_frame_div;
+diff --git a/src/apu/apu_vp_xemu.c b/src/apu/apu_vp_xemu.c
+index 706210a..2f42ca3 100644
+--- a/src/apu/apu_vp_xemu.c
++++ b/src/apu/apu_vp_xemu.c
+@@ -194,6 +194,73 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
+     d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
+ }
+ 
++enum { HRIR_UPDATING = 1, HRIR_VALID = 2, HRIR_SEQUENCE_STEP = 4 };
++
++static LONG hrtf_snapshot_word(const volatile LONG *word)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    return InterlockedCompareExchange((volatile LONG *)word, 0, 0);
++#else
++    return __atomic_load_n(word, __ATOMIC_SEQ_CST);
++#endif
++}
++
++/* VP writes may run from a guest MMIO fault. Publish atomic words plus a
++ * sequence marker; never wait for the HLE reader or take its locks. */
++static void publish_voice_hrtf(MCPXAPUState *d, uint32_t voice, unsigned entry)
++{
++    if (voice >= MCPX_HW_MAX_3D_VOICES)
++        return;
++
++    struct McpxApuPublishedHrtf *published = &d->hrtf_selected[voice];
++    LONG previous = hrtf_snapshot_word(&published->sequence);
++    if (((uint32_t)previous & HRIR_UPDATING) ||
++        InterlockedCompareExchange(&published->sequence,
++                                   previous | HRIR_UPDATING, previous) != previous)
++        return;
++
++    uint32_t next = ((uint32_t)previous & ~(HRIR_SEQUENCE_STEP - 1u)) +
++                    HRIR_SEQUENCE_STEP;
++    if (entry < HRTF_ENTRY_COUNT && d->hrtf_uploaded_words[entry] == UINT16_MAX) {
++        McpxApuHrtfSnapshot snapshot;
++        LONG words[ARRAY_SIZE(published->words)];
++        _Static_assert(sizeof(snapshot) == sizeof(words), "HRIR snapshot size");
++        for (int ear = 0; ear < 2; ear++) {
++            for (int tap = 0; tap < MCPX_APU_HRIR_TAPS; tap++) {
++                /* The VP's pre-normalization table holds exact multiples of 1/128. */
++                snapshot.taps[ear][tap] = (int8_t)(d->vp.hrtf.entries[entry].hrir[ear][tap] * 128.0f);
++            }
++        }
++        snapshot.itd_512 = (int16_t)(d->vp.hrtf.entries[entry].itd * 512.0f);
++        memcpy(words, &snapshot, sizeof(snapshot));
++        for (unsigned i = 0; i < ARRAY_SIZE(words); i++)
++            InterlockedExchange(&published->words[i], words[i]);
++        next |= HRIR_VALID;
++    }
++    InterlockedExchange(&published->sequence, (LONG)next);
++}
++
++int mcpx_apu_copy_voice_hrtf(const MCPXAPUState *d, uint32_t voice,
++                            McpxApuHrtfSnapshot *out)
++{
++    if (!d || !out || voice >= MCPX_HW_MAX_3D_VOICES)
++        return 0;
++
++    const struct McpxApuPublishedHrtf *published = &d->hrtf_selected[voice];
++    LONG previous = hrtf_snapshot_word(&published->sequence);
++    if ((previous & (HRIR_UPDATING | HRIR_VALID)) != HRIR_VALID)
++        return 0;
++
++    LONG words[ARRAY_SIZE(published->words)];
++    for (unsigned i = 0; i < ARRAY_SIZE(words); i++)
++        words[i] = hrtf_snapshot_word(&published->words[i]);
++    if (previous != hrtf_snapshot_word(&published->sequence))
++        return 0;
++
++    memcpy(out, words, sizeof(*out));
++    return 1;
++}
++
+ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+ {
+     unsigned int slot;
+@@ -397,6 +464,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+                                           d->vp.hrtf.entries[handle].hrir,
+                                           d->vp.hrtf.entries[handle].itd);
+         }
++        publish_voice_hrtf(d, (uint32_t)current_voice, (unsigned)handle);
+         break;
+     }
+     case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
+@@ -457,6 +525,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+         coeff_idx += 1;
+         set_hrir_coeff_tar(d, 0, coeff_idx, left1);
+         set_hrir_coeff_tar(d, 1, coeff_idx, right1);
++        d->hrtf_uploaded_words[d->vp.hrtf.current_entry] |= (uint16_t)(1u << slot);
+         break;
+     }
+     case NV1BA0_PIO_SET_HRIR_X: {
+@@ -467,6 +536,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+         set_hrir_coeff_tar(d, 0, 30, left30);
+         set_hrir_coeff_tar(d, 1, 30, right30);
+         d->vp.hrtf.entries[d->vp.hrtf.current_entry].itd = s6p9_to_float(itd);
++        d->hrtf_uploaded_words[d->vp.hrtf.current_entry] |= UINT16_C(0x8000);
+         break;
+     }
+     case NV1BA0_PIO_SET_CURRENT_INBUF_SGE:
+@@ -1909,6 +1979,9 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
+     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
+     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
++    memset(d->hrtf_uploaded_words, 0, sizeof(d->hrtf_uploaded_words));
++    for (uint32_t voice = 0; voice < MCPX_HW_MAX_3D_VOICES; voice++)
++        publish_voice_hrtf(d, voice, HRTF_NULL_HANDLE);
+     for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
+         hrtf_filter_init(&d->vp.filters[v].hrtf);
+     }
+diff --git a/src/hle/audio_output.h b/src/hle/audio_output.h
+index e0505ee..3643d42 100644
+--- a/src/hle/audio_output.h
++++ b/src/hle/audio_output.h
+@@ -84,6 +84,13 @@ typedef struct RecompAudioFilter {
+     float frequency, one_over_q;
+ } RecompAudioFilter;
+ 
++enum { RECOMP_HRIR_TAPS = 31 };
++typedef struct RecompAudioHrir {
++    float taps[2][RECOMP_HRIR_TAPS];
++    float delay;                    /* signed samples at 48 kHz, positive delays left */
++    int enabled;
++} RecompAudioHrir;
++
+ /* Where a slot's sound goes and how fast it plays.
+ 
+    levels[c][s] is the linear gain from source channel c (0, or 0 and 1 for
+@@ -103,6 +110,9 @@ typedef struct RecompAudioMix {
+     float reverb[2];
+     float ratio;
+     RecompAudioFilter filter;
++    /* Part of levels that carries the Xbox crosstalk (per-ear) signal. */
++    float xtlk[2][RECOMP_SPEAKERS];
++    RecompAudioHrir hrir;
+ } RecompAudioMix;
+ 
+ /* From the next submission on, and for every voice the slot gets until it is
+@@ -136,6 +146,7 @@ void recomp_audio_output_set_reverb(const RecompI3dl2 *room);
+ void recomp_audio_output_set_submix(uint32_t key, uint32_t channels,
+                                     const RecompAudioMix *mix,
+                                     int32_t volume_hundredth_db);
++void recomp_audio_output_remove_submix(uint32_t key);
+ void recomp_audio_output_route(uint32_t slot, uint32_t key);
+ 
+ /* The APU path's output (docs/technical/audio-architecture.md): the speaker
+diff --git a/src/hle/audio_output_sdl.c b/src/hle/audio_output_sdl.c
+index 6160322..a72113c 100644
+--- a/src/hle/audio_output_sdl.c
++++ b/src/hle/audio_output_sdl.c
+@@ -42,6 +42,7 @@
+ #define MIN_RATE        1000u
+ #define MAX_RATE        200000u
+ #define RESAMPLER_SLACK_FRAMES 8u
++#define HRIR_HISTORY 128u
+ 
+ typedef struct {
+     SDL_AudioStream *stream;
+@@ -65,6 +66,9 @@ typedef struct {
+     uint32_t dry, joins, bad_joins, gain_steps, big_gain_steps, remade, level_steps;
+     float    last_levels[2][RECOMP_SPEAKERS];
+     float    last_gain;
++    float    hrir_history[HRIR_HISTORY];
++    uint32_t hrir_pos;
++    int      hrir_active;
+     int16_t  tail[2];
+     int      have_tail;
+ } voice;
+@@ -180,15 +184,19 @@ static int effective_mix(uint32_t slot, uint32_t channels, RecompAudioMix *out)
+     }
+     if (sub) {
+         memset(out->levels, 0, sizeof out->levels);
++        memset(out->xtlk, 0, sizeof out->xtlk);
+         memset(out->reverb, 0, sizeof out->reverb);
++        out->hrir = sub->mix.hrir;
+         for (c = 0; c < channels && c < 2u; c++)
+             for (o = 0; o < sub->channels && o < 2u; o++) {
+                 float into;
+                 if (!(channels == 1u || sub->channels == 1u || o == c))
+                     continue;
+                 into = (sub->channels == 1u && channels == 2u) ? 0.5f : 1.0f;
+-                for (s = 0; s < RECOMP_SPEAKERS; s++)
++                for (s = 0; s < RECOMP_SPEAKERS; s++) {
+                     out->levels[c][s] += into * sub->mix.levels[o][s] * sub->gain;
++                    out->xtlk[c][s] += into * sub->mix.xtlk[o][s] * sub->gain;
++                }
+             }
+     }
+     return 1;
+@@ -287,11 +295,40 @@ static SDL_AudioDeviceID bus_open(float gain)
+     return bus;
+ }
+ 
+-/* The caller's PCM as float frames in the device's layout with the slot's
+- * mix applied: the voice's low-pass (a state-variable filter, as the
+- * console's and XAudio2's are) on each channel, then its speaker levels,
+- * folded onto the device's channels. */
+-static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm,
++/* Express the 48 kHz impulse response and ear delay in source frames.
++ * The SDL stream still owns resampling and counts the original PCM frames. */
++static uint32_t make_hrir_kernel(const RecompAudioHrir *hrir, float scale,
++                                 float kernel[2][HRIR_HISTORY])
++{
++    uint32_t len = 0;
++    float peak_gain[2] = {0.0f, 0.0f};
++    if (!(scale > 0.0f) ||
++        !((fabsf(hrir->delay) + RECOMP_HRIR_TAPS) * scale < HRIR_HISTORY - 1u))
++        return 0;
++    memset(kernel, 0, sizeof(float) * 2u * HRIR_HISTORY);
++    for (uint32_t ear = 0; ear < 2; ear++)
++        for (uint32_t k = 0; k < RECOMP_HRIR_TAPS; k++)
++            peak_gain[ear] += fabsf(hrir->taps[ear][k]);
++    /* Bound the float mixer gain without flattening the difference
++     * between ears or turning a quiet filter up. */
++    float gain = 1.0f / fmaxf(1.0f, fmaxf(peak_gain[0], peak_gain[1]));
++    for (uint32_t ear = 0; ear < 2; ear++) {
++        float delay = fmaxf(0.0f, ear == 0 ? hrir->delay : -hrir->delay);
++        for (uint32_t k = 0; k < RECOMP_HRIR_TAPS; k++) {
++            float at = (delay + (float)k) * scale;
++            uint32_t lo = (uint32_t)at;
++            float frac = at - (float)lo;
++            float tap = hrir->taps[ear][k] * gain;
++            kernel[ear][lo] += (1.0f - frac) * tap;
++            kernel[ear][lo + 1u] += frac * tap;
++            if (lo + 2u > len) len = lo + 2u;
++        }
++    }
++    return len;
++}
++
++/* Apply the voice filter and fold the dry and spatial bins into device channels. */
++static float *mix_pcm(voice *v, slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm,
+                       uint32_t bytes, uint32_t channels, uint32_t bits, uint32_t *out_bytes,
+                       float **send_out)
+ {
+@@ -308,9 +345,20 @@ static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm
+         cap = need;
+     }
+     float into[2][RECOMP_FOLD_MAX_CHANNELS];
++    float spatial[2][RECOMP_FOLD_MAX_CHANNELS] = {{0}};
++    float kernel[2][HRIR_HISTORY];
++    uint32_t hrir_len = channels == 1u && mix->hrir.enabled ?
++        make_hrir_kernel(&mix->hrir, (float)v->sample_rate *
++                         SDL_GetAudioStreamFrequencyRatio(v->stream) / 48000.0f, kernel) : 0u;
+     uint32_t n = g_out_channels, k;
+     float *sendp = NULL;
+ 
++    if (!hrir_len && v->hrir_active) {
++        memset(v->hrir_history, 0, sizeof v->hrir_history);
++        v->hrir_pos = 0;
++    }
++    v->hrir_active = hrir_len != 0u;
++
+     /* The reverb send, filtered as the dry path is, in channel 0. */
+     if (send_out) {
+         if (need > sendcap) {
+@@ -328,8 +376,16 @@ static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm
+     for (c = 0; c < 2u; c++)
+         for (k = 0; k < n; k++) {
+             into[c][k] = 0.0f;
+-            for (s = 0; s < RECOMP_SPEAKERS; s++)
++            for (s = 0; s < RECOMP_SPEAKERS; s++) {
+                 into[c][k] += mix->levels[c][s] * g_fold[s][k];
++                if (hrir_len && (s == RECOMP_SPEAKER_FRONT_LEFT || s == RECOMP_SPEAKER_FRONT_RIGHT ||
++                                 s == RECOMP_SPEAKER_BACK_LEFT || s == RECOMP_SPEAKER_BACK_RIGHT)) {
++                    uint32_t ear = s == RECOMP_SPEAKER_FRONT_RIGHT || s == RECOMP_SPEAKER_BACK_RIGHT;
++                    float spatial_gain = mix->xtlk[c][s] * g_fold[s][k];
++                    spatial[ear][k] += spatial_gain;
++                    into[c][k] -= spatial_gain;
++                }
++            }
+         }
+     for (f = 0; f < frames; f++) {
+         float *o = buf + (size_t)f * n;
+@@ -347,6 +403,18 @@ static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm
+             }
+             for (k = 0; k < n; k++)
+                 o[k] += x * into[c][k];
++            if (hrir_len) {
++                float ear[2] = {0.0f, 0.0f};
++                v->hrir_history[v->hrir_pos] = x;
++                for (k = 0; k < hrir_len; k++) {
++                    float delayed = v->hrir_history[(v->hrir_pos - k) & (HRIR_HISTORY - 1u)];
++                    ear[0] += delayed * kernel[0][k];
++                    ear[1] += delayed * kernel[1][k];
++                }
++                v->hrir_pos = (v->hrir_pos + 1u) & (HRIR_HISTORY - 1u);
++                for (k = 0; k < n; k++)
++                    o[k] += ear[0] * spatial[0][k] + ear[1] * spatial[1][k];
++            }
+             if (sendp)
+                 sendp[(size_t)f * n] += x * mix->reverb[c];
+         }
+@@ -842,6 +910,25 @@ void recomp_audio_output_set_submix(uint32_t key, uint32_t channels, const Recom
+     pthread_mutex_unlock(&g_lock);
+ }
+ 
++void recomp_audio_output_remove_submix(uint32_t key)
++{
++    uint32_t i;
++    if (!key) return;
++    pthread_mutex_lock(&g_lock);
++    for (i = 0; i < SUBMIXES; i++)
++        if (g_submixes[i].key == key) {
++            memset(&g_submixes[i], 0, sizeof g_submixes[i]);
++            break;
++        }
++    for (i = 0; i < VOICE_COUNT; i++)
++        if (g_mixes[i].route == key) {
++            g_mixes[i].route = 0;
++            if (++g_mixes[i].generation == 0)
++                g_mixes[i].generation = 1;
++        }
++    pthread_mutex_unlock(&g_lock);
++}
++
+ /* The room (audio_reverb.c), twice: the APU path's stream runs its reverb
+  * send (mix bin 10) through g_reverb, and the native path's voices' sends
+  * reach g_bus_reverb through the send bus (bus_postmix). */
+@@ -1087,7 +1174,7 @@ int recomp_audio_output_submit(uint32_t slot, const uint8_t *pcm, uint32_t bytes
+     if (v->mixed) {
+         uint32_t out_bytes = 0;
+         float *send = NULL;
+-        const float *frames = mix_pcm(&g_mixes[slot], &eff, pcm, bytes, channels,
++        const float *frames = mix_pcm(v, &g_mixes[slot], &eff, pcm, bytes, channels,
+                                       bits_per_sample, &out_bytes, v->send ? &send : NULL);
+         if (!frames || !SDL_PutAudioStreamData(v->stream, frames, (int)out_bytes)) {
+             drop_buffer(slot, "submit");
+diff --git a/src/hle/audio_output_xaudio2.cpp b/src/hle/audio_output_xaudio2.cpp
+index 48c6af2..a8b235e 100644
+--- a/src/hle/audio_output_xaudio2.cpp
++++ b/src/hle/audio_output_xaudio2.cpp
+@@ -117,11 +117,11 @@ IXAudio2SubmixVoice *meter_mix;
+ IXAudio2SubmixVoice *reverb_voice;
+ uint32_t reverb_inputs;             /* 1, or 2 where the reverb would not take mono */
+ Submix submixes[kSubmixCount];
++/* The buffer and stream services share this voice graph. */
++std::mutex output_lock;
+ /* The APU path's stream (recomp_audio_output_mix_*): one float source voice
+    of RECOMP_MIX_CHANNELS, the six speakers folded onto the mix by
+-   foldSpeaker and the last channel sent only to the reverb. Its own lock: it
+-   is fed from the APU's frame thread, not under DirectSound's. */
+-std::mutex mix_lock;
++   foldSpeaker and the last channel sent only to the reverb. */
+ IXAudio2SourceVoice *mix_voice;
+ uint32_t mix_rate;
+ constexpr uint32_t kMixQueue = 64;
+@@ -298,7 +298,7 @@ Submix *findSubmix(uint32_t key)
+ /* A voice's sends: the submix it is routed to, or the speakers and the
+    reverb. A new send gets XAudio2's default levels, so the reverb's is set to
+    nothing straight away; the mix, if any, sets it properly. */
+-void applySends(IXAudio2Voice *v, uint32_t channels, uint32_t route)
++HRESULT applySends(IXAudio2Voice *v, uint32_t channels, uint32_t route)
+ {
+     XAUDIO2_SEND_DESCRIPTOR d[2] = {};
+     uint32_t n = 0;
+@@ -310,11 +310,12 @@ void applySends(IXAudio2Voice *v, uint32_t channels, uint32_t route)
+         if (reverb_voice) d[n++] = {0, reverb_voice};
+     }
+     XAUDIO2_VOICE_SENDS sends{n, d};
+-    v->SetOutputVoices(&sends);
+-    if (!sub && reverb_voice) {
++    HRESULT result = v->SetOutputVoices(&sends);
++    if (SUCCEEDED(result) && !sub && reverb_voice) {
+         float zero[2 * 2] = {};
+         v->SetOutputMatrix(reverb_voice, channels, reverb_inputs, zero);
+     }
++    return result;
+ }
+ 
+ /* The speaker and reverb levels of `mix` on `v`, which has `channels`. */
+@@ -344,7 +345,8 @@ void applyMix(uint32_t slot, OutputVoice &voice)
+         return;
+     const uint32_t route = sm.route && findSubmix(sm.route) ? sm.route : 0;
+     if (voice.route_applied != route) {
+-        applySends(voice.source, voice.channels, route);
++        if (FAILED(applySends(voice.source, voice.channels, route)))
++            return;
+         voice.route_applied = route;
+         voice.mix_applied = 0;          /* the matrices go with the sends */
+     }
+@@ -382,6 +384,23 @@ void applyMix(uint32_t slot, OutputVoice &voice)
+     voice.mix_applied = sm.generation;
+ }
+ 
++/* XAudio2 cannot destroy a submix while another voice sends to it. */
++void destroySubmix(Submix &sub)
++{
++    uint32_t key = sub.key;
++    IXAudio2SubmixVoice *target = sub.voice;
++    sub = {};
++    for (uint32_t slot = 0; slot < kVoiceCount; ++slot) {
++        OutputVoice &voice = voices[slot];
++        if (!voice.source || voice.route_applied != key)
++            continue;
++        applyMix(slot, voice);
++        if (voice.route_applied == key)
++            destroyVoice(voice);
++    }
++    target->DestroyVoice();
++}
++
+ float gainOf(int32_t hundredth_db)
+ {
+     if (hundredth_db <= -10000) return 0.0f;
+@@ -440,6 +459,7 @@ void dropBuffer(uint32_t slot, const char *reason)
+ 
+ extern "C" void recomp_audio_output_initialize(void)
+ {
++    std::lock_guard<std::mutex> hold(output_lock);
+     checkCriticalError();
+     if (attempted) return;
+     attempted = true;
+@@ -587,6 +607,7 @@ extern "C" void recomp_audio_output_initialize(void)
+ 
+ extern "C" void recomp_audio_output_shutdown(void)
+ {
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (summary_printed) return;
+     recomp_audio_health_report();
+     checkCriticalError();
+@@ -601,6 +622,7 @@ extern "C" void recomp_audio_output_shutdown(void)
+ 
+ extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
+ {
++    std::lock_guard<std::mutex> hold(output_lock);
+     checkCriticalError();
+     if (slot < kVoiceCount) destroyVoice(voices[slot]);
+ }
+@@ -614,6 +636,7 @@ extern "C" void recomp_audio_output_release_voice(uint32_t slot)
+ 
+ extern "C" void recomp_audio_output_set_mix(uint32_t slot, const RecompAudioMix *mix)
+ {
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (slot >= kVoiceCount || !mix) return;
+     SlotMix &sm = mixes[slot];
+     if (sm.set && std::memcmp(&sm.mix, mix, sizeof sm.mix) == 0)
+@@ -626,6 +649,7 @@ extern "C" void recomp_audio_output_set_mix(uint32_t slot, const RecompAudioMix
+ 
+ extern "C" void recomp_audio_output_route(uint32_t slot, uint32_t key)
+ {
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (slot >= kVoiceCount || mixes[slot].route == key) return;
+     mixes[slot].route = key;
+     if (++mixes[slot].generation == 0) mixes[slot].generation = 1;
+@@ -637,16 +661,15 @@ extern "C" void recomp_audio_output_set_submix(uint32_t key, uint32_t channels,
+                                                int32_t volume_hundredth_db)
+ {
+     recomp_audio_output_initialize();
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (!engine || !key || !mix || !master_channels) return;
+     if (channels < 1 || channels > 2) channels = 2;
+     Submix *sub = findSubmix(key);
+     if (sub && sub->channels != channels) {
+         /* A different shape: make it again, and point what was routed to it
+            there anew at the next submission. */
+-        sub->voice->DestroyVoice();
+-        *sub = {};
++        destroySubmix(*sub);
+         sub = nullptr;
+-        for (auto &v : voices) if (v.route_applied == key) v.route_applied = ~0u;
+     }
+     if (!sub) {
+         for (auto &s : submixes) if (!s.voice) { sub = &s; break; }
+@@ -677,9 +700,23 @@ extern "C" void recomp_audio_output_set_submix(uint32_t key, uint32_t channels,
+     sub->voice->SetVolume(gainOf(volume_hundredth_db));
+ }
+ 
++extern "C" void recomp_audio_output_remove_submix(uint32_t key)
++{
++    if (!key) return;
++    std::lock_guard<std::mutex> hold(output_lock);
++    for (auto &mix : mixes)
++        if (mix.route == key) {
++            mix.route = 0;
++            if (++mix.generation == 0) mix.generation = 1;
++        }
++    if (Submix *sub = findSubmix(key))
++        destroySubmix(*sub);
++}
++
+ extern "C" void recomp_audio_output_set_reverb(const RecompI3dl2 *room)
+ {
+     recomp_audio_output_initialize();
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (!engine || !reverb_voice) return;
+     if (!room || room->room <= -10000) {
+         reverb_voice->SetVolume(0.0f);
+@@ -707,6 +744,7 @@ extern "C" void recomp_audio_output_set_reverb(const RecompI3dl2 *room)
+ 
+ extern "C" void recomp_audio_output_clear_mix(uint32_t slot)
+ {
++    std::lock_guard<std::mutex> hold(output_lock);
+     /* The slot's next voice gets the default mapping and the submitted rate.
+        The current one keeps what it has rather than being restarted, which
+        would drop what it has queued. */
+@@ -717,6 +755,7 @@ extern "C" void recomp_audio_output_clear_mix(uint32_t slot)
+ extern "C" int recomp_audio_output_position(uint32_t slot, uint64_t *played_bytes,
+                                             uint32_t *queued_buffers)
+ {
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (!engine || slot >= kVoiceCount) return 0;
+     OutputVoice &voice = voices[slot];
+     if (!voice.source) return 0;
+@@ -736,6 +775,7 @@ extern "C" int recomp_audio_output_submit(
+     int32_t volume_hundredth_db)
+ {
+     recomp_audio_output_initialize();
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (!engine || bytes == 0) return 0;
+     if (slot >= kVoiceCount || !pcm || bytes > kMaxBufferBytes ||
+         sample_rate < XAUDIO2_MIN_SAMPLE_RATE ||
+@@ -878,7 +918,7 @@ extern "C" int recomp_audio_output_mix_submit(const float *frames, uint32_t coun
+                                               uint32_t rate)
+ {
+     recomp_audio_output_initialize();
+-    std::lock_guard<std::mutex> hold(mix_lock);
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (!engine || !master_channels || !frames || !count || rate < 1000 || rate > 200000) {
+         recomp_audio_health_refused();
+         return 0;
+@@ -966,7 +1006,7 @@ extern "C" int recomp_audio_output_mix_submit(const float *frames, uint32_t coun
+ 
+ extern "C" int recomp_audio_output_mix_queued_ms(void)
+ {
+-    std::lock_guard<std::mutex> hold(mix_lock);
++    std::lock_guard<std::mutex> hold(output_lock);
+     if (!engine)
+         return -1;
+     if (!mix_voice || !mix_rate)
+diff --git a/src/hle/hle_dsound.c b/src/hle/hle_dsound.c
+index 371328b..8a1ca75 100644
+--- a/src/hle/hle_dsound.c
++++ b/src/hle/hle_dsound.c
+@@ -165,6 +165,13 @@ typedef struct Notify {
+ 
+ static Buffer g_buffers[SLOTS];
+ static Notify g_notify[SLOTS];
++enum { MAX_MIXINS = 32u };
++static struct {
++    uint32_t key, channels;
++    uint64_t serial;
++    int32_t volume;
++    RecompAudioMix mix;
++} g_told_mixins[MAX_MIXINS];
+ static CRITICAL_SECTION g_lock;
+ static INIT_ONCE g_lock_once = INIT_ONCE_STATIC_INIT;
+ 
+@@ -183,6 +190,25 @@ static void lock(void)
+ 
+ static void unlock(void) { LeaveCriticalSection(&g_lock); }
+ 
++static void unpublish_mix_in(uint32_t key, uint64_t serial)
++{
++    for (uint32_t i = 0; i < MAX_MIXINS; ++i)
++        if (g_told_mixins[i].key == key && (!serial || g_told_mixins[i].serial == serial)) {
++            g_told_mixins[i].key = 0;
++            recomp_audio_output_remove_submix(key);
++            return;
++        }
++}
++
++void hle_dsound_buffer_created(uint32_t key, uint32_t flags, uint32_t mixbins)
++{
++    if (!key) return;
++    lock();
++    unpublish_mix_in(key, 0u);
++    hle_ds3d_created(key, flags, mixbins);
++    unlock();
++}
++
+ /* Where the buffer settings (data, size, play and loop regions) sit moved by
+  * 4 bytes between DSOUND 5344 and 5455: the XDK's own
+  * CDirectSoundBufferSettings_SetBufferData keeps the data pointer at +0xB8
+@@ -656,6 +682,7 @@ static void pump(Buffer *b, uint64_t now)
+     }
+     {
+         int32_t volume = (int32_t)setting(b->iface, SET_VOLUME);
++        int32_t route_volume;
+         RecompAudioMix mix;
+         uint32_t rate = out->sample_rate, route = 0u, played_at = out->sample_rate;
+         uint32_t amp[10], multi[10];
+@@ -663,14 +690,17 @@ static void pump(Buffer *b, uint64_t now)
+         int has_multi = hle_ds3d_envelope(b->iface, 1u, multi) && multi[EGD_MODE] != 0u;
+         float doppler = 1.0f;
+ 
+-        if (hle_ds3d_mix(b->iface, channels, volume, has_multi, &mix, &route)) {
++        if (hle_ds3d_mix(b->iface, channels, volume, has_multi, &mix, &route, &route_volume)) {
+             /* Submitted at its own rate; the mix's ratio plays it at the
+              * model's, so a rate change never restarts the host voice. */
+             doppler = mix.ratio;
+             rate = out->original_sample_rate;
+             mix.ratio = (float)out->sample_rate / (float)rate;
++            if (route)
++                hle_dsound_publish_mix_in(route);
+             recomp_audio_output_set_mix(slot_of(b), &mix);
+             recomp_audio_output_route(slot_of(b), route);
++            volume += route_volume;
+             b->mixed = 1;
+         } else if (b->mixed) {
+             recomp_audio_output_clear_mix(slot_of(b));
+@@ -738,13 +768,11 @@ static Buffer *find(uint32_t iface)
+ }
+ 
+ /* No free slot: give one back. A buffer the title released holds its slot
+- * until something notices (IDirectSoundBuffer_Release below catches the usual
+- * way, but a buffer can also be freed under the interface), so first any slot
+- * whose buffer is gone -- its settings no longer what was modelled -- and
+- * failing that the one least recently used that is not playing, paused or
+- * stopping through a release; it is modelled afresh if the title uses it
+- * again. Rainbow Six 3 creates and frees a buffer per sound, filled all 256
+- * slots during its first level, and every sound after that was silent: the
++ * until something notices, unless CDirectSoundBuffer_Release retires it. Try
++ * a slot whose settings no longer match, then the least recently used slot
++ * that is not playing, paused or stopping through a release. If used again,
++ * it is modelled afresh. Rainbow Six 3 filled all 256 slots during its first
++ * level, and every sound after that was silent: the
+  * main gun among them. Returns 1 if a slot is free now. */
+ static int reclaim_slot(uint64_t now)
+ {
+@@ -971,42 +999,58 @@ void hle_dsound_stream_service(uint64_t now);   /* hle_dsound_stream.c */
+  * its own mix bins, 3D position and volume as any voice is, and what the
+  * title routed into it with SetOutputBuffer plays through it. Refreshed
+  * every 20 ms, and only told the host when something changed. */
++static void publish_mix_in(uint32_t key, uint64_t serial)
++{
++    uint32_t format = setting(key, SET_FORMAT);
++    uint32_t channels = (format >> 16) & 0xFFu, route, k;
++    int32_t volume = (int32_t)setting(key, SET_VOLUME);
++    RecompAudioMix mix;
++    if (channels < 1u || channels > 2u) channels = 2u;
++    if (!hle_ds3d_mix(key, channels, volume, 1, &mix, &route, NULL))
++        return;
++    for (k = 0; k < MAX_MIXINS; k++)
++        if (g_told_mixins[k].key == key) break;
++    if (k < MAX_MIXINS && g_told_mixins[k].channels == channels &&
++        g_told_mixins[k].serial == serial && g_told_mixins[k].volume == volume &&
++        memcmp(&g_told_mixins[k].mix, &mix, sizeof mix) == 0)
++        return;
++    if (k == MAX_MIXINS)
++        for (k = 0; k < MAX_MIXINS; k++)
++            if (!g_told_mixins[k].key) break;
++    if (k < MAX_MIXINS) {
++        g_told_mixins[k].key = key;
++        g_told_mixins[k].serial = serial;
++        g_told_mixins[k].channels = channels;
++        g_told_mixins[k].volume = volume;
++        g_told_mixins[k].mix = mix;
++    }
++    recomp_audio_output_set_submix(key, channels, &mix, volume);
++}
++
++void hle_dsound_publish_mix_in(uint32_t key)
++{
++    /* A short sound may be fully queued before the periodic refresh. */
++    lock();
++    uint64_t serial = hle_ds3d_live_mix_in(key);
++    if (serial)
++        publish_mix_in(key, serial);
++    unlock();
++}
++
+ static void mixins_service(uint64_t now)
+ {
+     static uint64_t last;
+-    static struct { uint32_t key, channels; int32_t volume; RecompAudioMix mix; } told[32];
+-    uint32_t keys[32], n, i, k;
++    HleDs3dMixin targets[MAX_MIXINS];
++    uint32_t n;
+ 
+     if (now - last < 20u)
+         return;
+     last = now;
+-    n = hle_ds3d_mixins(keys, 32u);
+-    for (i = 0; i < n; i++) {
+-        uint32_t format = setting(keys[i], SET_FORMAT);
+-        uint32_t channels = (format >> 16) & 0xFFu, route;
+-        int32_t volume = (int32_t)setting(keys[i], SET_VOLUME);
+-        RecompAudioMix mix;
+-        if (channels < 1u || channels > 2u) channels = 2u;
+-        if (!hle_ds3d_mix(keys[i], channels, volume, 1, &mix, &route))
+-            continue;
+-        for (k = 0; k < 32u; k++)
+-            if (told[k].key == keys[i]) break;
+-        if (k < 32u && told[k].channels == channels && told[k].volume == volume &&
+-            memcmp(&told[k].mix, &mix, sizeof mix) == 0)
+-            continue;
+-        if (k == 32u)
+-            for (k = 0; k < 32u; k++)
+-                if (!told[k].key) break;
+-        if (k < 32u) {
+-            told[k].key = keys[i];
+-            told[k].channels = channels;
+-            told[k].volume = volume;
+-            told[k].mix = mix;
+-        }
+-        lock();
+-        recomp_audio_output_set_submix(keys[i], channels, &mix, volume);
+-        unlock();
+-    }
++    lock();
++    n = hle_ds3d_mixins(targets, MAX_MIXINS);
++    for (uint32_t i = 0; i < n; i++)
++        publish_mix_in(targets[i].key, targets[i].serial);
++    unlock();
+ }
+ 
+ static DWORD WINAPI service_thread(LPVOID param)
+@@ -1326,32 +1370,40 @@ HLE_EXPORT(IDirectSoundBuffer_Stop)
+     HLE_RETURN(HLE_ARG(0) ? RECOMP_DSOUND_OK : RECOMP_DSOUND_POINTER_ERROR);
+ }
+ 
+-/* ULONG IDirectSoundBuffer_Release(this)
+- * The title's own Release runs; when it was the last reference the buffer is
+- * gone, and so is its slot here, with its host voice. Before this a released
+- * buffer kept its slot until a change was noticed, which for one that was not
+- * playing was never (reclaim_slot, above). */
+-HLE_ORIGINAL(IDirectSoundBuffer_Release);
+-HLE_EXPORT(IDirectSoundBuffer_Release)
++/* The public PAL wrapper and a routed voice dropping its destination both
++ * dispatch to this method. Its object pointer precedes the public interface
++ * by 0x1C, which is the key used by the host mixer. */
++HLE_ORIGINAL(CDirectSoundBuffer_Release);
++HLE_EXPORT(CDirectSoundBuffer_Release)
+ {
+     static unsigned long released;
+-    uint32_t iface = HLE_ARG(0);
++    uint32_t object = HLE_ARG(0);
++    uint32_t iface = object ? object + 0x1Cu : 0u;
++    uint64_t serial;
+ 
+-    if (!hle_original_IDirectSoundBuffer_Release)
++    if (!hle_original_CDirectSoundBuffer_Release)
+         HLE_RETURN(0u);
+-    HLE_CALL_ORIGINAL(IDirectSoundBuffer_Release);
++    /* Prevent mix-in service reads without holding a host lock while the
++     * original takes DirectSound's guest lock. */
++    lock();
++    serial = iface ? hle_ds3d_buffer_releasing(iface) : 0u;
++    unlock();
++    HLE_CALL_ORIGINAL(CDirectSoundBuffer_Release);
++    lock();
++    hle_ds3d_buffer_released(iface, serial, g_eax == 0u);
+     if (g_eax == 0u && iface) {
+         Buffer *b;
+-        lock();
++        if (serial)
++            unpublish_mix_in(iface, serial);
+         b = find(iface);
+         if (b) {
+             retire(b);
+             if (!released++)
+-                fprintf(stderr, "[DSOUND] IDirectSoundBuffer_Release: a released buffer "
++                fprintf(stderr, "[DSOUND] CDirectSoundBuffer_Release: a released buffer "
+                         "gives its slot back\n");
+         }
+-        unlock();
+     }
++    unlock();
+ }
+ 
+ /* HRESULT IDirectSoundBuffer_StopEx(this, REFERENCE_TIME rtTimeStamp, flags).
+diff --git a/src/hle/hle_dsound_3d.c b/src/hle/hle_dsound_3d.c
+index f3914b0..106605d 100644
+--- a/src/hle/hle_dsound_3d.c
++++ b/src/hle/hle_dsound_3d.c
+@@ -43,11 +43,8 @@
+  *
+  * Not reproduced, said here so nobody takes this for the console's output:
+  *
+- *   - The HRTF. A 3D voice's crosstalk bins (XTLK, 6-9) are filtered per ear
+- *     on the console by an HRTF the voice processor runs; here the two ears
+- *     are a constant-power pan from where the source is relative to the
+- *     listener's right. Left/right placement is right; the console's head
+- *     shadowing, interaural delay and front/back coloration are not there.
++ *   - 3D voices without a captured Xbox per-ear filter use a constant-power
++ *     pan instead. The packed XACT mix-ins can use the uploaded filter.
+  *   - The rear crosstalk bins are silent, as the XDK makes them when the
+  *     console is not in surround mode.
+  *   - Reverb (I3DL2, bin 10) and the effect sends (FXSEND, 11+) feed the DSP's
+@@ -73,6 +70,7 @@
+ HLE_GROUP(audio)
+ #include "audio_path.h"
+ #include "hle_dsound_3d.h"
++#include "../apu/apu.h"
+ 
+ int xbox_EnvSwitch(const char *name, int default_on);
+ 
+@@ -121,6 +119,8 @@ typedef struct Ds3dListener {
+ 
+ typedef struct Voice {
+     uint32_t key;                   /* the interface pointer the title holds */
++    uint64_t serial;
++    unsigned releasing;             /* outstanding guest Release calls */
+     int is3d;                       /* created with DSBCAPS_CTRL3D, or given 3D */
+     int mute_at_max;
+     Ds3dBuffer now, pending;
+@@ -144,6 +144,9 @@ typedef struct Voice {
+     int32_t filter_fc;
+     uint32_t filter_q;
+     uint32_t output;                /* SetOutputBuffer: the mix-in buffer, 0 = speakers */
++    int32_t packed_direct, packed_front, packed_back, packed_center, packed_room;
++    RecompAudioHrir hrir;
++    int packed_3d;
+     int mixin;                      /* created with DSBCAPS_MIXIN */
+     /* SetEG: DSENVELOPEDESC as given, for the amplitude envelope [0] and the
+      * multi (pitch and filter) envelope [1]. */
+@@ -252,6 +255,7 @@ static Voice *find(uint32_t key)
+  * one mixed longest ago -- it has gone quiet the longest. */
+ static Voice *get(uint32_t key)
+ {
++    static uint64_t next_serial;
+     Voice *v = find(key), *oldest = NULL;
+     uint32_t i;
+ 
+@@ -263,6 +267,7 @@ static Voice *get(uint32_t key)
+     if (!v) v = oldest;
+     memset(v, 0, sizeof *v);
+     v->key = key;
++    v->serial = ++next_serial;
+     default_buffer(&v->now);
+     v->pending = v->now;
+     return v;
+@@ -376,8 +381,44 @@ static int speaker_of(uint32_t bin)
+     }
+ }
+ 
++static int32_t packed_level(int64_t value)
++{
++    return value < -10000 ? -10000 : value > 0 ? 0 : (int32_t)value;
++}
++
++/* The PAL XACT path hands the XDK a computed voice record, not a position.
++ * Read the record after the XDK merges updates, using its bin sums. */
++static void snapshot_voice_levels(Voice *v, uint32_t settings)
++{
++    v->packed_3d = 0;
++    if (!settings || !guest_readable(settings, 0xBCu) || !(HLE_MEM32(settings + 8u) & (1u << 24u)))
++        return;
++    uint32_t data = HLE_MEM32(settings + 0xB8u);
++    if (!data || !guest_readable(data + 4u, 32u)) return;
++    int64_t d[8];
++    for (uint32_t i = 0; i < 8; ++i)
++        d[i] = (int32_t)HLE_MEM32(data + 4u + i * 4u);
++    v->packed_direct = packed_level(d[0] + d[1]);
++    v->packed_front = packed_level(v->packed_direct + d[2] + d[4] + d[6]);
++    v->packed_back = packed_level(v->packed_direct + d[3] + d[6]);
++    v->packed_center = packed_level(v->packed_direct + d[2] + d[5] + d[6]);
++    v->packed_room = packed_level(v->packed_direct + d[7]);
++    v->packed_3d = 1;
++}
++
++static int32_t packed_bin_level(const Voice *v, uint32_t bin)
++{
++    switch (bin) {
++    case BIN_XTLK_FRONT_LEFT: case BIN_XTLK_FRONT_RIGHT: return v->packed_front;
++    case BIN_XTLK_BACK_LEFT: case BIN_XTLK_BACK_RIGHT: return v->packed_back;
++    case 2: return v->packed_center;
++    case BIN_I3DL2: return v->packed_room;
++    default: return v->packed_direct;
++    }
++}
++
+ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int force,
+-                 RecompAudioMix *mix, uint32_t *route)
++                 RecompAudioMix *mix, uint32_t *route, int32_t *route_volume)
+ {
+     static Voice none;              /* a voice nothing was said about */
+     Voice *v;
+@@ -396,7 +437,7 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+     lock();
+     v = find(key);
+     if (!v || (!v->is3d && !v->bins_set && !v->i3dl2_set && !v->filter_mode && !v->output &&
+-               !v->eg_set[1])) {
++               !v->eg_set[1] && !v->packed_3d)) {
+         if (!force) {
+             unlock();
+             return 0;
+@@ -407,8 +448,12 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         }
+     }
+     memset(mix, 0, sizeof *mix);
++    if (v->packed_3d)
++        mix->hrir = v->hrir;
+     *route = v->output;
+-    three_d = v->is3d && v->now.mode != DS3DMODE_DISABLE;
++    if (route_volume)
++        *route_volume = v->output && v->packed_3d ? v->packed_direct : 0;
++    three_d = !v->packed_3d && v->is3d && v->now.mode != DS3DMODE_DISABLE;
+ 
+     if (three_d) {
+         const Ds3dBuffer *b = &v->now;
+@@ -459,12 +504,15 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         int32_t atten = vols[k] > 0 ? 0 : vols[k];
+         float gain;
+ 
++        if (v->packed_3d)
++            atten += packed_bin_level(v, bin);
++
+         if (bin == BIN_I3DL2) {
+             /* The send into the room: the bin's level, the 3D distance and
+              * cone (the XDK adds them to this bin as to the speakers), and
+              * SetI3DL2Source's room level. */
+             if (three_d) atten += dist + cone;
+-            if (v->i3dl2_set) atten += v->i3dl2_room > 0 ? 0 : v->i3dl2_room;
++            if (!v->packed_3d && v->i3dl2_set) atten += v->i3dl2_room > 0 ? 0 : v->i3dl2_room;
+             if (voice_volume + atten > -ATTEN_SILENT) {
+                 mix->reverb[c] += powf(10.0f, (float)atten / 2000.0f);
+                 reverb_heard = 1;
+@@ -473,7 +521,7 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         }
+         if (speaker < 0)
+             continue;
+-        if (v->i3dl2_set)               /* SetI3DL2Source's direct-path level */
++        if (!v->packed_3d && v->i3dl2_set) /* SetI3DL2Source's direct-path level */
+             atten += v->i3dl2_direct > 0 ? 0 : v->i3dl2_direct;
+         if (three_d) {
+             atten += dist + cone;
+@@ -488,6 +536,8 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         if (three_d && bin >= BIN_XTLK_FRONT_LEFT && bin <= BIN_XTLK_BACK_RIGHT)
+             gain *= (bin == BIN_XTLK_FRONT_LEFT || bin == BIN_XTLK_BACK_LEFT) ? ear_left : ear_right;
+         levels[c][speaker] += gain;
++        if (mix->hrir.enabled && bin >= BIN_XTLK_FRONT_LEFT && bin <= BIN_XTLK_BACK_RIGHT)
++            mix->xtlk[c][speaker] += gain;
+         audible = 1;
+     }
+     if (!audible && !reverb_heard) {
+@@ -507,7 +557,7 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+         fprintf(stderr, "[DS3D] voice %08X %s mode %u at %.1f m: distance %d (min %.1f max %.1f "
+                 "rolloff %.2f curve %u points), cone %d (hundredths dB), ears %.2f/%.2f, "
+                 "doppler x%.3f, volume %d, into %08X%s, %u bins:",
+-                key, three_d ? "3D" : "2D", v->now.mode, (double)distance, dist,
++                key, v->packed_3d ? "XACT" : three_d ? "3D" : "2D", v->now.mode, (double)distance, dist,
+                 (double)v->now.min_distance, (double)v->now.max_distance,
+                 (double)(g_listener.rolloff_factor * v->now.rolloff_factor),
+                 v->now.curve ? v->now.curve_points : 0u, cone,
+@@ -515,6 +565,8 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+                 v->output, v->mixin ? " (a mix-in)" : "", count);
+         for (k = 0; k < count; k++)
+             fprintf(stderr, " %u@%d", bins[k], vols[k]);
++        if (v->hrir.enabled)
++            fprintf(stderr, " HRTF delay %.2f", (double)v->hrir.delay);
+         fprintf(stderr, " -> L %.2f R %.2f C %.2f BL %.2f BR %.2f\n",
+                 (double)(levels[0][0] + (channels == 2u ? levels[1][0] : 0.0f)),
+                 (double)(levels[0][1] + (channels == 2u ? levels[1][1] : 0.0f)),
+@@ -550,17 +602,64 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
+     return 1;
+ }
+ 
+-uint32_t hle_ds3d_mixins(uint32_t *keys, uint32_t max)
++uint32_t hle_ds3d_mixins(HleDs3dMixin *targets, uint32_t max)
+ {
+     uint32_t i, n = 0u;
+     lock();
+     for (i = 0; i < VOICES && n < max; i++)
+-        if (g_voices[i].key && g_voices[i].mixin)
+-            keys[n++] = g_voices[i].key;
++        if (g_voices[i].key && g_voices[i].mixin && !g_voices[i].releasing)
++            targets[n++] = (HleDs3dMixin){g_voices[i].key, g_voices[i].serial};
+     unlock();
+     return n;
+ }
+ 
++uint64_t hle_ds3d_live_mix_in(uint32_t key)
++{
++    uint64_t serial = 0;
++    lock();
++    Voice *v = find(key);
++    if (v && v->mixin && !v->releasing)
++        serial = v->serial;
++    unlock();
++    return serial;
++}
++
++uint64_t hle_ds3d_buffer_releasing(uint32_t key)
++{
++    uint64_t serial = 0;
++    lock();
++    Voice *v = find(key);
++    if (v) {
++        ++v->releasing;
++        serial = v->serial;
++    }
++    unlock();
++    return serial;
++}
++
++void hle_ds3d_buffer_released(uint32_t key, uint64_t serial, int final)
++{
++    int mixin = 0;
++    if (!serial) return;
++    lock();
++    Voice *v = find(key);
++    if (v && v->serial == serial) {
++        if (final) {
++            mixin = v->mixin;
++            memset(v, 0, sizeof *v);
++        } else {
++            --v->releasing;
++        }
++    }
++    if (mixin)
++        for (uint32_t i = 0; i < VOICES; i++)
++            if (g_voices[i].output == key)
++                g_voices[i].output = 0;
++    unlock();
++    if (mixin && tracing())
++        fprintf(stderr, "[DS3D] release mix-in buffer %08X\n", key);
++}
++
+ int hle_ds3d_envelope(uint32_t voice, uint32_t which, uint32_t out[10])
+ {
+     Voice *v;
+@@ -1344,6 +1443,76 @@ HLE_EXPORT(IDirectSoundStream_SetOutputBuffer)
+     PASS(IDirectSoundStream_SetOutputBuffer);
+ }
+ 
++/* This PAL XDK public thunk tail-jumps without adjusting its arguments.
++ * Keep the target interface key used by the host mix-in registry. */
++HLE_ORIGINAL(CDirectSoundStream_SetOutputBuffer);
++HLE_EXPORT(CDirectSoundStream_SetOutputBuffer)
++{
++    uint32_t stream = HLE_ARG(0), target = HLE_ARG(1);
++    HLE_CALL_ORIGINAL(CDirectSoundStream_SetOutputBuffer);
++    if ((int32_t)g_eax >= 0)
++        output_buffer(stream, target);
++}
++
++static void observe_3d_voice(uint32_t key, uint32_t setting_slot)
++{
++    _Static_assert((int)RECOMP_HRIR_TAPS == MCPX_APU_HRIR_TAPS, "HRIR tap count");
++    if (!key || !guest_readable(setting_slot, 4u)) return;
++    uint32_t settings = HLE_MEM32(setting_slot);
++    lock();
++    Voice *v = get(key);
++    if (v) {
++        snapshot_voice_levels(v, settings);
++        memset(&v->hrir, 0, sizeof v->hrir);
++        if (v->packed_3d && v->mixin && guest_readable(key - 0x10u, 4u)) {
++            /* The PAL buffer's embedded voice points to its MCPX client. */
++            uint32_t chip = HLE_MEM32(key - 0x10u);
++            McpxApuHrtfSnapshot hrtf;
++            if (chip && guest_readable(chip + 0xCu, 4u) &&
++                mcpx_apu_copy_voice_hrtf(g_apu_state, HLE_MEM32(chip + 0xCu) & 0xFFFFu, &hrtf)) {
++                for (uint32_t ear = 0; ear < 2; ear++)
++                    for (uint32_t tap = 0; tap < RECOMP_HRIR_TAPS; tap++)
++                        v->hrir.taps[ear][tap] = (float)hrtf.taps[ear][tap] / 128.0f;
++                v->hrir.delay = (float)hrtf.itd_512 / 512.0f;
++                v->hrir.enabled = 1;
++            }
++        }
++    }
++    unlock();
++}
++
++HLE_ORIGINAL(IDirectSoundBuffer_Set3DVoiceData);
++HLE_EXPORT(IDirectSoundBuffer_Set3DVoiceData)
++{
++    uint32_t key = HLE_ARG(0);
++    HLE_CALL_ORIGINAL(IDirectSoundBuffer_Set3DVoiceData);
++    if ((int32_t)g_eax >= 0) observe_3d_voice(key, key - 0xCu);
++}
++
++HLE_ORIGINAL(CDirectSoundStream_Set3DVoiceData);
++HLE_EXPORT(CDirectSoundStream_Set3DVoiceData)
++{
++    uint32_t key = HLE_ARG(0);
++    HLE_CALL_ORIGINAL(CDirectSoundStream_Set3DVoiceData);
++    if ((int32_t)g_eax >= 0) observe_3d_voice(key, key + 0x14u);
++}
++
++HLE_ORIGINAL(IDirectSoundBuffer_Use3DVoiceData);
++HLE_EXPORT(IDirectSoundBuffer_Use3DVoiceData)
++{
++    uint32_t key = HLE_ARG(0);
++    HLE_CALL_ORIGINAL(IDirectSoundBuffer_Use3DVoiceData);
++    if ((int32_t)g_eax >= 0) observe_3d_voice(key, key - 0xCu);
++}
++
++HLE_ORIGINAL(CDirectSoundStream_Use3DVoiceData);
++HLE_EXPORT(CDirectSoundStream_Use3DVoiceData)
++{
++    uint32_t key = HLE_ARG(0);
++    HLE_CALL_ORIGINAL(CDirectSoundStream_Use3DVoiceData);
++    if ((int32_t)g_eax >= 0) observe_3d_voice(key, key + 0x14u);
++}
++
+ /* SetEG(this, pEnvelopeDesc): DSENVELOPEDESC's ten DWORDs, the first saying
+  * which envelope: DSEG_AMPLITUDE is 1 and DSEG_MULTI is 0. Stored here as
+  * [0] amplitude, [1] multi, which is how hle_dsound.c runs them.
+@@ -1442,7 +1611,7 @@ static void buffer_created(uint32_t desc, uint32_t out)
+     if ((int32_t)g_eax < 0 || !out || !guest_readable(out, 4u) ||
+         !desc || !guest_readable(desc, 0x14u))
+         return;
+-    hle_ds3d_created(HLE_MEM32(out), HLE_MEM32(desc + 4u), HLE_MEM32(desc + 0x10u));
++    hle_dsound_buffer_created(HLE_MEM32(out), HLE_MEM32(desc + 4u), HLE_MEM32(desc + 0x10u));
+ }
+ 
+ HLE_ORIGINAL(DirectSoundCreateBuffer);
+diff --git a/src/hle/hle_dsound_3d.h b/src/hle/hle_dsound_3d.h
+index b0e68b8..27d3410 100644
+--- a/src/hle/hle_dsound_3d.h
++++ b/src/hle/hle_dsound_3d.h
+@@ -14,7 +14,9 @@
+  * reverb, relative to the voice's own volume (`voice_volume`, hundredths of
+  * a dB, which decides where the hardware's attenuation runs out), the
+  * Doppler shift as mix->ratio, and the voice's filter. *route is the mix-in
+- * buffer it plays into (SetOutputBuffer), 0 for the speakers.
++ * buffer it plays into (SetOutputBuffer), 0 for the speakers. Routed
++ * sources apply `route_volume` (if supplied) in hundredths of a dB before
++ * mixing into that output buffer.
+  *
+  * Returns 0 when the title has said nothing about this voice -- no 3D, no
+  * mix bins, no filter, no I3DL2 source, no output buffer -- so the caller
+@@ -22,11 +24,17 @@
+  * file existed. `force` computes the default mix instead (a mix-in buffer's
+  * own submix needs one whatever was said). */
+ int hle_ds3d_mix(uint32_t voice, uint32_t channels, int32_t voice_volume, int force,
+-                 RecompAudioMix *mix, uint32_t *route);
++                 RecompAudioMix *mix, uint32_t *route, int32_t *route_volume);
+ 
+ /* The mix-in buffers (DSBCAPS_MIXIN) that exist: up to `max` interface
+  * pointers into `keys`; returns how many. */
+-uint32_t hle_ds3d_mixins(uint32_t *keys, uint32_t max);
++typedef struct HleDs3dMixin {
++    uint32_t key;
++    uint64_t serial;
++} HleDs3dMixin;
++uint32_t hle_ds3d_mixins(HleDs3dMixin *targets, uint32_t max);
++uint64_t hle_ds3d_live_mix_in(uint32_t key);
++void hle_dsound_publish_mix_in(uint32_t key);
+ 
+ /* Called by hle_dsound.c's service thread, outside any lock of its own:
+  * hands a changed I3DL2 room (SetI3DL2Listener) to the host's reverb. */
+@@ -47,6 +55,9 @@ uint32_t hle_ds3d_stream_frequency(uint32_t stream);
+  * an earlier one there is gone. `flags` is the DSBUFFERDESC/DSSTREAMDESC
+  * dwFlags; `mixbins` a guest LPCDSMIXBINS or 0. */
+ void hle_ds3d_created(uint32_t voice, uint32_t flags, uint32_t mixbins);
++void hle_dsound_buffer_created(uint32_t buffer, uint32_t flags, uint32_t mixbins);
++uint64_t hle_ds3d_buffer_releasing(uint32_t buffer);
++void hle_ds3d_buffer_released(uint32_t buffer, uint64_t serial, int final);
+ 
+ /* Xbox pitch (1/4096 octave relative to 48 kHz) as a frequency in Hz. */
+ uint32_t hle_ds3d_pitch_to_frequency(int32_t pitch);
+diff --git a/src/hle/hle_dsound_stream.c b/src/hle/hle_dsound_stream.c
+index 0125bd5..d9fb85f 100644
+--- a/src/hle/hle_dsound_stream.c
++++ b/src/hle/hle_dsound_stream.c
+@@ -640,22 +640,26 @@ static void pump(Stream *s, uint64_t now)
+              * clock is the host's play position, which counts what was
+              * submitted however fast it plays. */
+             RecompAudioMix mix;
++            int32_t volume = stream_volume(s), route_volume;
+             uint32_t route = 0u;
+-            if (hle_ds3d_mix(s->iface, s->channels, stream_volume(s), 0, &mix, &route)) {
++            if (hle_ds3d_mix(s->iface, s->channels, volume, 0, &mix, &route, &route_volume)) {
+                 uint32_t asked = hle_ds3d_stream_frequency(s->iface);
+                 mix.ratio *= asked ? (float)asked / (float)s->rate : 1.0f;
++                if (route)
++                    hle_dsound_publish_mix_in(route);
+                 recomp_audio_output_set_mix(slot_of(s), &mix);
+                 recomp_audio_output_route(slot_of(s), route);
++                volume += route_volume;
+                 s->mixed = 1;
+             } else if (s->mixed) {
+                 recomp_audio_output_clear_mix(slot_of(s));
+                 recomp_audio_output_route(slot_of(s), 0u);
+                 s->mixed = 0;
+             }
++            if (!recomp_audio_output_submit(slot_of(s), pcm, bytes, s->rate, s->channels,
++                                            out_bits(s), volume))
++                break;
+         }
+-        if (!recomp_audio_output_submit(slot_of(s), pcm, bytes, s->rate, s->channels,
+-                                        out_bits(s), stream_volume(s)))
+-            break;
+         s->sent += bytes;
+     }
+ }

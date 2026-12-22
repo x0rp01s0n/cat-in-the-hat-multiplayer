@@ -1,0 +1,189 @@
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+index 7b0ba58..3150f2a 100644
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -333,7 +333,7 @@ static struct {
+     uint64_t at;
+     float x, y;
+     int width, height;
+-} g_menu_click;
++} g_menu_click, g_menu_rclick;
+ static struct {
+     int down;
+     float x, y;
+@@ -348,6 +348,7 @@ void recomp_menu_click_active(uint32_t menu_cookie)
+     AcquireSRWLockExclusive(&g_menu_click_lock);
+     if (!menu_cookie || menu_cookie != g_menu_cookie || now > g_menu_active_until) {
+         g_menu_click.width = 0;
++        g_menu_rclick.width = 0;
+         g_menu_wheel = 0;
+         if (!menu_cookie || menu_cookie != g_menu_cookie)
+             g_menu_drag.down = 0;
+@@ -450,7 +451,25 @@ static void shadow_left_click(void *user, float x, float y, int width, int heigh
+     ReleaseSRWLockExclusive(&g_menu_click_lock);
+ }
+ 
+-static int take_menu_click(float *x, float *y, int edge_anchored)
++static void shadow_right_click(void *user, float x, float y, int width, int height)
++{
++    uint64_t now = GetTickCount64();
++    (void)user;
++
++    AcquireSRWLockExclusive(&g_menu_click_lock);
++    if (width <= 0 || height <= 0) {
++        g_menu_rclick.width = 0;
++    } else if (g_menu_cookie && now <= g_menu_active_until) {
++        g_menu_rclick.at = now;
++        g_menu_rclick.x = x;
++        g_menu_rclick.y = y;
++        g_menu_rclick.width = width;
++        g_menu_rclick.height = height;
++    }
++    ReleaseSRWLockExclusive(&g_menu_click_lock);
++}
++
++static int take_menu_click_slot(float *x, float *y, int edge_anchored, int is_right)
+ {
+     uint64_t now = GetTickCount64();
+     UINT width = 0, height = 0;
+@@ -458,14 +477,25 @@ static int take_menu_click(float *x, float *y, int edge_anchored)
+     D3D8DisplayFit fit;
+ 
+     AcquireSRWLockExclusive(&g_menu_click_lock);
+-    if (g_menu_click.width > 0 && now <= g_menu_active_until &&
+-        now - g_menu_click.at <= MENU_CLICK_LIFETIME_MS) {
+-        width = (UINT)g_menu_click.width;
+-        height = (UINT)g_menu_click.height;
+-        pixel_x = g_menu_click.x;
+-        pixel_y = g_menu_click.y;
+-    }
+-    g_menu_click.width = 0;
++    if (is_right) {
++        if (g_menu_rclick.width > 0 && now <= g_menu_active_until &&
++            now - g_menu_rclick.at <= MENU_CLICK_LIFETIME_MS) {
++            width = (UINT)g_menu_rclick.width;
++            height = (UINT)g_menu_rclick.height;
++            pixel_x = g_menu_rclick.x;
++            pixel_y = g_menu_rclick.y;
++        }
++        g_menu_rclick.width = 0;
++    } else {
++        if (g_menu_click.width > 0 && now <= g_menu_active_until &&
++            now - g_menu_click.at <= MENU_CLICK_LIFETIME_MS) {
++            width = (UINT)g_menu_click.width;
++            height = (UINT)g_menu_click.height;
++            pixel_x = g_menu_click.x;
++            pixel_y = g_menu_click.y;
++        }
++        g_menu_click.width = 0;
++    }
+     ReleaseSRWLockExclusive(&g_menu_click_lock);
+     if (!width || !g_shadow_width || !g_shadow_height)
+         return 0;
+@@ -490,6 +520,16 @@ static int take_menu_click(float *x, float *y, int edge_anchored)
+     return 1;
+ }
+ 
++static int take_menu_click(float *x, float *y, int edge_anchored)
++{
++    return take_menu_click_slot(x, y, edge_anchored, 0);
++}
++
++int recomp_menu_take_right_click(float *x, float *y)
++{
++    return take_menu_click_slot(x, y, 0, 1);
++}
++
+ static int (*g_recomp_menu_click_hook)(float *x, float *y, int (*next)(float *, float *));
+ static int (*g_recomp_win32_text_hook)(uint32_t msg, uint32_t wp, uint32_t lp);
+ 
+@@ -663,6 +703,14 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+             shadow_left_click(NULL, mx, my, mw, mh);
+             shadow_left_drag(NULL, 1, mx, my, mw, mh);
+         }
++    } else if (msg == WM_RBUTTONDOWN && GetFocus() == hwnd && !shadow_mouse_look()) {
++        RECT area;
++
++        if (GetClientRect(hwnd, &area)) {
++            float mx = (float)(short)LOWORD(lp), my = (float)(short)HIWORD(lp);
++            int mw = area.right - area.left, mh = area.bottom - area.top;
++            shadow_right_click(NULL, mx, my, mw, mh);
++        }
+     } else if (msg == WM_MOUSEMOVE && (wp & MK_LBUTTON) && GetFocus() == hwnd && !shadow_mouse_look()) {
+         RECT area;
+ 
+@@ -689,6 +737,7 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+         if (LOWORD(wp) == WA_INACTIVE) {
+             recomp_mouse_focus(0);
+             shadow_left_click(NULL, 0, 0, 0, 0);
++            shadow_right_click(NULL, 0, 0, 0, 0);
+             shadow_left_drag(NULL, 0, 0, 0, 0, 0);
+             shadow_mouse_capture(hwnd, 0);
+         } else {
+@@ -710,6 +759,7 @@ static LRESULT CALLBACK shadow_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+         break;
+     case WM_SIZE:
+         shadow_left_click(NULL, 0, 0, 0, 0);
++        shadow_right_click(NULL, 0, 0, 0, 0);
+         shadow_left_drag(NULL, 0, 0, 0, 0, 0);
+         /* fall through */
+     case WM_MOVE:
+@@ -1045,6 +1095,7 @@ static HWND shadow_window(UINT width, UINT height)
+     cb.on_mouse_motion = shadow_host_mouse_motion;
+     cb.on_mouse_button = shadow_host_mouse_button;
+     cb.on_left_click = shadow_left_click;
++    cb.on_right_click = shadow_right_click;
+     cb.on_left_drag = shadow_left_drag;
+     cb.on_mouse_wheel = shadow_mouse_wheel;
+     /* The title's own name, out of its XBE certificate (UTF-8). */
+diff --git a/src/host/host.h b/src/host/host.h
+index 7349245..b17d2df 100644
+--- a/src/host/host.h
++++ b/src/host/host.h
+@@ -80,6 +80,7 @@ typedef struct {
+     /* A focused left click with a free cursor, in drawable pixels. A zero
+      * size cancels pending input on loss of focus or a drawable resize. */
+     void (*on_left_click)(void *user, float x, float y, int width, int height);
++    void (*on_right_click)(void *user, float x, float y, int width, int height);
+     /* Live left-button press/drag/release state for free-cursor sliders. */
+     void (*on_left_drag)(void *user, int down, float x, float y, int width, int height);
+     /* Vertical mouse wheel notches (>0 scroll up, <0 scroll down) for menus. */
+diff --git a/src/host/host_sdl.c b/src/host/host_sdl.c
+index 5a04a84..2519cda 100644
+--- a/src/host/host_sdl.c
++++ b/src/host/host_sdl.c
+@@ -733,6 +733,8 @@ static void dispatch_event(const SDL_Event *e)
+             recomp_mouse_focus(0);
+             if (w->cb.on_left_click)
+                 w->cb.on_left_click(w->cb.user, 0, 0, 0, 0);
++            if (w->cb.on_right_click)
++                w->cb.on_right_click(w->cb.user, 0, 0, 0, 0);
+             if (w->cb.on_left_drag)
+                 w->cb.on_left_drag(w->cb.user, 0, 0, 0, 0, 0);
+             /* Their releases go to whatever has the focus now. */
+@@ -781,6 +783,16 @@ static void dispatch_event(const SDL_Event *e)
+                 } else if (!e->button.down && w->cb.on_left_drag) {
+                     w->cb.on_left_drag(w->cb.user, 0, 0, 0, 0, 0);
+                 }
++            } else if (e->button.button == SDL_BUTTON_RIGHT && e->button.down &&
++                       SDL_GetAtomicInt(&w->focus) && !SDL_GetWindowRelativeMouseMode(w->sdl)) {
++                int w_points, h_points, w_pixels, h_pixels;
++
++                if (SDL_GetWindowSize(w->sdl, &w_points, &h_points) && w_points > 0 && h_points > 0 &&
++                    SDL_GetWindowSizeInPixels(w->sdl, &w_pixels, &h_pixels) && w->cb.on_right_click) {
++                    float px = e->button.x * w_pixels / w_points;
++                    float py = e->button.y * h_pixels / h_points;
++                    w->cb.on_right_click(w->cb.user, px, py, w_pixels, h_pixels);
++                }
+             }
+             if (w->cb.on_mouse_button)
+                 w->cb.on_mouse_button(w->cb.user, e->button.button, e->button.down ? 1 : 0);
+@@ -814,6 +826,8 @@ static void dispatch_event(const SDL_Event *e)
+         if (e->window.windowID == w->id) {
+             if (w->cb.on_left_click)
+                 w->cb.on_left_click(w->cb.user, 0, 0, 0, 0);
++            if (w->cb.on_right_click)
++                w->cb.on_right_click(w->cb.user, 0, 0, 0, 0);
+             if (w->cb.on_left_drag)
+                 w->cb.on_left_drag(w->cb.user, 0, 0, 0, 0, 0);
+             if (w->cb.on_resize && e->window.data1 > 0 && e->window.data2 > 0)

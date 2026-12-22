@@ -1,0 +1,16 @@
+{
+  "controllers": [{
+    "port": 1,
+    "bindings": {
+      "a": ["pad:a", "key:SPACE", "key:H"],
+      "x": ["pad:x", "key:Q", "key:J", "mouse:left"],
+      "y": ["pad:y", "key:SHIFT", "key:CTRL", "key:E", "key:K"],
+      "b": ["pad:b", "key:F", "key:L", "mouse:right"],
+      "start": ["pad:start", "key:ESCAPE"],
+      "lstick_up": ["pad:ly+", "key:W", "key:UP"],
+      "lstick_down": ["pad:ly-", "key:S", "key:DOWN"],
+      "lstick_left": ["pad:lx-", "key:A", "key:LEFT"],
+      "lstick_right": ["pad:lx+", "key:D", "key:RIGHT"]
+    }
+  }]
+}

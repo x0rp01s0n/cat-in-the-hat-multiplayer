@@ -1,0 +1,318 @@
+diff --git a/src/hle/audio_output_sdl.c b/src/hle/audio_output_sdl.c
+--- a/src/hle/audio_output_sdl.c
++++ b/src/hle/audio_output_sdl.c
+@@ -107,7 +107,7 @@
+     RecompAudioMix mix;
+     float gain;
+ } submix;
+-#define SUBMIXES 128u
++#define SUBMIXES 256u
+ 
+ /* Every voice is handed to SDL as float frames in the device's own channel
+  * layout, with its mix and the fold-down (audio_speakers.h) already applied:
+@@ -124,7 +124,7 @@
+ static SDL_AtomicInt     g_device;
+ static voice             g_voices[VOICE_COUNT];
+ /* Voices let go of by release_voice, playing out what they hold. */
+-#define DRAINING_MAX 64u
++#define DRAINING_MAX 128u
+ static SDL_AudioStream  *g_draining[DRAINING_MAX];
+ static slot_mix          g_mixes[VOICE_COUNT];
+ static submix            g_submixes[SUBMIXES];
+@@ -969,6 +969,11 @@
+         for (i = 0; i < VOICE_COUNT; i++)
+             if (g_mixes[i].route == key && ++g_mixes[i].generation == 0)
+                 g_mixes[i].generation = 1;
++    } else {
++        static int warned;
++        if (!warned++)
++            fprintf(stderr, "[audio-output] more than %u mix-in buffers; "
++                    "the rest play to the speakers\n", SUBMIXES);
+     }
+     audio_unlock(&g_lock);
+ }
+diff --git a/src/hle/audio_output_xaudio2.cpp b/src/hle/audio_output_xaudio2.cpp
+--- a/src/hle/audio_output_xaudio2.cpp
++++ b/src/hle/audio_output_xaudio2.cpp
+@@ -79,7 +79,7 @@
+     IXAudio2SubmixVoice *voice;
+     uint32_t channels;
+ };
+-constexpr uint32_t kSubmixCount = 128;
++constexpr uint32_t kSubmixCount = 256;
+ 
+ /* Voices may play up to this much faster than they are submitted. */
+ constexpr float kMaxFrequencyRatio = 8.0f;
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ -355,6 +355,7 @@
+     g_menu_cookie = menu_cookie;
+     g_menu_active_until = now + MENU_CLICK_LIFETIME_MS;
+     ReleaseSRWLockExclusive(&g_menu_click_lock);
++    recomp_bindings_suppress_mouse(menu_cookie ? MENU_CLICK_LIFETIME_MS : 0);
+ }
+ 
+ static void shadow_mouse_wheel(void *user, int delta)
+diff --git a/src/hle/hle_dsound.c b/src/hle/hle_dsound.c
+--- a/src/hle/hle_dsound.c
++++ b/src/hle/hle_dsound.c
+@@ -165,7 +165,7 @@
+ 
+ static Buffer g_buffers[SLOTS];
+ static Notify g_notify[SLOTS];
+-enum { MAX_MIXINS = 128u };
++enum { MAX_MIXINS = 256u };
+ static struct {
+     uint32_t key, channels;
+     uint64_t serial;
+@@ -198,12 +198,17 @@
+ 
+ static void unpublish_mix_in(uint32_t key, uint64_t serial)
+ {
++    int matched = 0;
+     for (uint32_t i = 0; i < MAX_MIXINS; ++i)
+-        if (g_told_mixins[i].key == key && (!serial || g_told_mixins[i].serial == serial)) {
++        if (g_told_mixins[i].key == key &&
++            (!serial || !g_told_mixins[i].serial || g_told_mixins[i].serial == serial)) {
+             g_told_mixins[i].key = 0;
+-            recomp_audio_output_remove_submix(key);
+-            return;
++            g_told_mixins[i].serial = 0;
++            matched = 1;
++            break;
+         }
++    if (matched || !serial)
++        recomp_audio_output_remove_submix(key);
+ }
+ 
+ void hle_dsound_buffer_created(uint32_t key, uint32_t flags, uint32_t mixbins)
+@@ -1031,13 +1036,18 @@
+     if (k == MAX_MIXINS)
+         for (k = 0; k < MAX_MIXINS; k++)
+             if (!g_told_mixins[k].key) break;
+-    if (k < MAX_MIXINS) {
+-        g_told_mixins[k].key = key;
+-        g_told_mixins[k].serial = serial;
+-        g_told_mixins[k].channels = channels;
+-        g_told_mixins[k].volume = volume;
+-        g_told_mixins[k].mix = mix;
++    if (k == MAX_MIXINS) {
++        static int warned;
++        if (!warned++)
++            fprintf(stderr, "[DSOUND] more than %u live mix-in buffers; "
++                    "skipping extra submixes\n", MAX_MIXINS);
++        return;
+     }
++    g_told_mixins[k].key = key;
++    g_told_mixins[k].serial = serial;
++    g_told_mixins[k].channels = channels;
++    g_told_mixins[k].volume = volume;
++    g_told_mixins[k].mix = mix;
+     recomp_audio_output_set_submix(key, channels, &mix, volume);
+ }
+ 
+diff --git a/src/hle/hle_dsound_stream.c b/src/hle/hle_dsound_stream.c
+--- a/src/hle/hle_dsound_stream.c
++++ b/src/hle/hle_dsound_stream.c
+@@ -93,6 +93,7 @@
+     DSSTREAMSTATUS_PAUSED  = 0x00020000u,
+     DSSTREAMSTATUS_STARVED = 0x00040000u,
+     DSSTREAMPAUSE_RESUME = 0u, DSSTREAMPAUSE_PAUSE = 1u, DSSTREAMPAUSE_SYNCHPLAYBACK = 2u,
++    DSSTREAMPAUSE_PAUSEEX = 3u,
+ 
+     LEAD_MS  = 400,                  /* how far ahead of the clock the host is fed */
+     CHUNK_MS = 100,                  /* per submission; XAudio2 queues four */
+@@ -1208,7 +1209,10 @@
+     if (s) {
+         s->active_ms = now;
+         s->synch_held = mode == DSSTREAMPAUSE_SYNCHPLAYBACK;
+-        if (mode == DSSTREAMPAUSE_RESUME) {
++        /* Xbox XDK CMcpxStream_Pause(3) (DSSTREAMPAUSE_PAUSEEX) clears both pause
++         * bits if active, else arms deferred auto-resume without pausing; treating
++         * it as PAUSE left XACT sound-source streams permanently wedged. */
++        if (mode == DSSTREAMPAUSE_RESUME || mode == DSSTREAMPAUSE_PAUSEEX) {
+             resume_stream(s, now);
+         } else {                      /* PAUSE, and SYNCHPLAYBACK until SynchPlayback */
+             /* RECOMP_DSOUND_IGNORE_PAUSE=1: refuse to pause, as an
+diff --git a/src/input/input_bindings.c b/src/input/input_bindings.c
+--- a/src/input/input_bindings.c
++++ b/src/input/input_bindings.c
+@@ -39,7 +39,7 @@
+ #  include <SDL3/SDL.h>      /* the keyboard (sdl_key_down) */
+ #endif
+ 
+-#define MAX_SOURCES 4
++#define MAX_SOURCES 8
+ #define PORTS XBOX_MAX_CONTROLLERS
+ 
+ /* XInput's own left-stick default. A stick is bound as two halves, so the
+@@ -478,7 +478,7 @@
+ 
+ /* One element of "controllers". Starts from the defaults for whichever port
+  * it names, so a file that lists two bindings is a two-binding change. */
+-static const char *parse_controller(const char *p, int index, int *bad)
++static const char *parse_controller(const char *p, int index, int *bad, Controller out[PORTS])
+ {
+     Controller tmp;
+     char key[48], value[64];
+@@ -539,11 +539,11 @@
+                 tmp.bind[i].src[s].kind == SRC_MOUSE)
+                 tmp.has_key = 1;
+     }
+-    g_ctl[port] = tmp;
++    out[port] = tmp;
+     return p + 1;
+ }
+ 
+-static int parse_config(const char *text)
++static int parse_config(const char *text, Controller out[PORTS])
+ {
+     const char *p = ws(text);
+     char key[48];
+@@ -570,7 +570,7 @@
+         } else if (strcmp(key, "controllers") == 0 && *p == '[') {
+             p = ws(p + 1);
+             while (*p && *p != ']') {
+-                p = parse_controller(p, index++, &bad);
++                p = parse_controller(p, index++, &bad, out);
+                 if (!p)
+                     return 0;
+                 p = ws(p);
+@@ -707,38 +707,63 @@
+     g_look.ready = 1;
+ }
+ 
+-void recomp_bindings_init(void)
++static void load_bindings(int quiet)
+ {
++    Controller next[PORTS];
++    char next_path[sizeof g_path];
+     char *text;
+-    int i;
++    int have = 0, i;
+ 
+-    if (g_ready)
+-        return;
+-    g_ready = 1;
++    next_path[0] = '\0';
+     for (i = 0; i < PORTS; i++)
+-        defaults_for(&g_ctl[i], i);
+-    if (find_config(g_path, sizeof g_path) && (text = read_file(g_path)) != NULL) {
+-        if (parse_config(text)) {
+-            g_have_path = 1;
++        defaults_for(&next[i], i);
++    if (find_config(next_path, sizeof next_path) && (text = read_file(next_path)) != NULL) {
++        if (parse_config(text, next)) {
++            have = 1;
+         } else {
+             fprintf(stderr, "[INPUT] %s is not a binding config this build "
+-                            "can read; using the built-in bindings\n", g_path);
++                            "can read; using the built-in bindings\n", next_path);
+             for (i = 0; i < PORTS; i++)
+-                defaults_for(&g_ctl[i], i);
++                defaults_for(&next[i], i);
+         }
+         free(text);
+     }
+     for (i = 0; i < PORTS; i++)
+-        describe(&g_ctl[i], g_ctl[i].label, sizeof g_ctl[i].label);
+-    fprintf(stderr, "[INPUT] bindings from %s\n",
+-            g_have_path ? g_path : "the built-in defaults (no config file)");
+-    for (i = 0; i < PORTS; i++)
+-        fprintf(stderr, "[INPUT]   controller %d: %s\n", i + 1, g_ctl[i].label);
+-    look_settings();
+-    if (g_look.on)
+-        fprintf(stderr, "[INPUT] mouse look: controller 1's right stick, sensitivity %d%s\n",
+-                g_look.sensitivity,
+-                g_ctl[0].device == DEV_NONE ? " -- but controller 1 reads nothing" : "");
++        describe(&next[i], next[i].label, sizeof next[i].label);
++    memcpy(g_ctl, next, sizeof g_ctl);
++    if (have)
++        snprintf(g_path, sizeof g_path, "%s", next_path);
++    else
++        g_path[0] = '\0';
++    g_have_path = have;
++    if (!quiet) {
++        fprintf(stderr, "[INPUT] bindings from %s\n",
++                g_have_path ? g_path : "the built-in defaults (no config file)");
++        for (i = 0; i < PORTS; i++)
++            fprintf(stderr, "[INPUT]   controller %d: %s\n", i + 1, g_ctl[i].label);
++        look_settings();
++        if (g_look.on)
++            fprintf(stderr, "[INPUT] mouse look: controller 1's right stick, sensitivity %d%s\n",
++                    g_look.sensitivity,
++                    g_ctl[0].device == DEV_NONE ? " -- but controller 1 reads nothing" : "");
++        fflush(stderr);
++    }
++}
++
++void recomp_bindings_init(void)
++{
++    if (g_ready)
++        return;
++    g_ready = 1;
++    load_bindings(0);
++}
++
++void recomp_bindings_reload(void)
++{
++    g_ready = 1;
++    load_bindings(1);
++    fprintf(stderr, "[INPUT] reloaded bindings from %s\n",
++            g_have_path ? g_path : "the built-in defaults");
+     fflush(stderr);
+ }
+ 
+@@ -1050,6 +1075,14 @@
+ 
+ static volatile long g_mouse_dx, g_mouse_dy;   /* not yet read */
+ static volatile long g_mouse_held;             /* bit per RECOMP_MOUSE_* */
++static volatile unsigned long long g_mouse_suppress_until;
++
++void recomp_bindings_suppress_mouse(int duration_ms)
++{
++    unsigned long long until = duration_ms > 0 ? now_ms() + (unsigned long long)duration_ms : 0ull;
++    g_mouse_suppress_until = until;
++    MOUSE_AND(&g_mouse_held, 0);
++}
+ 
+ int recomp_mouse_look(void)
+ {
+@@ -1191,8 +1224,17 @@
+     switch (s->kind) {
+     case SRC_KEY:
+         return key_down(kc, s->arg) && (s->arg != 0x0d || !enter_is_host_shortcut(kc)) ? 255 : 0;
+-    case SRC_MOUSE:
++    case SRC_MOUSE: {
++        unsigned long long until = g_mouse_suppress_until;
++        if (until) {
++            if (now_ms() < until)
++                return 0;
++            g_mouse_suppress_until = 0ull;
++            MOUSE_AND(&g_mouse_held, 0);
++            return 0;
++        }
+         return (g_mouse_held & (1L << s->arg)) ? 255 : 0;
++    }
+     case SRC_PAD_BUTTON:
+         if (!have_pad)
+             return 0;
+diff --git a/src/input/input_bindings.h b/src/input/input_bindings.h
+--- a/src/input/input_bindings.h
++++ b/src/input/input_bindings.h
+@@ -29,6 +29,14 @@
+  * read (or the built-in defaults) and the device on each port. */
+ void recomp_bindings_init(void);
+ 
++/* Re-read the binding config file from disk at runtime (e.g. after switching
++ * control presets in an in-game menu). */
++void recomp_bindings_reload(void);
++
++/* Suppress mouse: sources for duration_ms (0 to clear) while menus or overlays
++ * own pointer clicks so menu clicks do not trigger mouse:left / mouse:right. */
++void recomp_bindings_suppress_mouse(int duration_ms);
++
+ /* The config file actually read, or NULL when the built-in defaults are in
+  * use. Valid after recomp_bindings_init(). */
+ const char *recomp_bindings_source_path(void);
