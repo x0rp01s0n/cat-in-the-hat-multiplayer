@@ -1,0 +1,194 @@
+diff --git a/src/apu/apu_mmio_hook.c b/src/apu/apu_mmio_hook.c
+index 892eca4..5219d0a 100644
+--- a/src/apu/apu_mmio_hook.c
++++ b/src/apu/apu_mmio_hook.c
+@@ -102,175 +102,26 @@ static int decode_modrm_len(const uint8_t *ip, int has_rex_b)
+  * Instruction decoder for APU MMIO access
+  * ============================================================ */
+ 
++static uint64_t apu_mmio_rd_cb(void *dev, uint32_t off, int size)
++{
++    g_apu_mmio_read_count++;
++    return mcpx_apu_mmio_read((MCPXAPUState *)dev, off, (unsigned)size);
++}
++
++static void apu_mmio_wr_cb(void *dev, uint32_t off, uint64_t val, int size)
++{
++    g_apu_mmio_write_count++;
++    mcpx_apu_mmio_write((MCPXAPUState *)dev, off, val, (unsigned)size);
++}
++
+ static bool apu_decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
+ {
+     const uint8_t *ip = (const uint8_t *)ctx->Rip;
++    (void)is_write;
+     if (!g_apu_state) return false;
+ 
+-    int prefix_len = 0;
+-    int has_66 = 0;
+-    int rex = 0, has_rex = 0;
+-
+-    while (1) {
+-        uint8_t b = ip[prefix_len];
+-        if (b == 0x66) { has_66 = 1; prefix_len++; }
+-        else if (b == 0xF2 || b == 0xF3) { prefix_len++; }
+-        else if (b >= 0x40 && b <= 0x4F) { rex = b; has_rex = 1; prefix_len++; }
+-        else break;
+-    }
+-
+-    int rex_w = has_rex && (rex & 0x08);
+-    int rex_r = has_rex && (rex & 0x04);
+-    int rex_b = has_rex && (rex & 0x01);
+-
+-    const uint8_t *opcode = ip + prefix_len;
+-    int access_size = 4;
+-    if (has_66) access_size = 2;
+-    if (rex_w) access_size = 8;
+-
+-    /* MOV r/m, r (write: 88/89) */
+-    if (opcode[0] == 0x89 || opcode[0] == 0x88) {
+-        if (opcode[0] == 0x88) access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t val = *ctx_reg64(ctx, reg);
+-        mcpx_apu_mmio_write(g_apu_state, mmio_offset, val, access_size);
+-        ctx->Rip += prefix_len + 1 + modrm_len;
+-        g_apu_mmio_write_count++;
+-        return true;
+-    }
+-
+-    /* MOV r/m, imm (write: C7 /0)
+-     *
+-     * The immediate is 16-bit under a 0x66 prefix and 32-bit otherwise -- it
+-     * is never 64-bit, even with REX.W, which sign-extends imm32. Reading 4
+-     * bytes for the 16-bit form took two bytes of the next instruction as
+-     * part of the value and then resumed RIP two bytes past it. */
+-    if (opcode[0] == 0xC7) {
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        int imm_len = has_66 ? 2 : 4;
+-        uint32_t imm = has_66
+-            ? *(const uint16_t *)(opcode + 1 + modrm_len)
+-            : *(const uint32_t *)(opcode + 1 + modrm_len);
+-        mcpx_apu_mmio_write(g_apu_state, mmio_offset, imm, access_size);
+-        ctx->Rip += prefix_len + 1 + modrm_len + imm_len;
+-        g_apu_mmio_write_count++;
+-        return true;
+-    }
+-
+-    /* MOV r/m8, imm8 (write: C6 /0) */
+-    if (opcode[0] == 0xC6) {
+-        access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        uint8_t imm = *(opcode + 1 + modrm_len);
+-        mcpx_apu_mmio_write(g_apu_state, mmio_offset, imm, 1);
+-        ctx->Rip += prefix_len + 1 + modrm_len + 1;
+-        g_apu_mmio_write_count++;
+-        return true;
+-    }
+-
+-    /* MOV r, r/m (read: 8A/8B) */
+-    if (opcode[0] == 0x8B || opcode[0] == 0x8A) {
+-        if (opcode[0] == 0x8A) access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t val = mcpx_apu_mmio_read(g_apu_state, mmio_offset, access_size);
+-        uint64_t *dst = ctx_reg64(ctx, reg);
+-        if (access_size == 1) *dst = (*dst & ~0xFFULL) | (val & 0xFF);
+-        else if (access_size == 2) *dst = (*dst & ~0xFFFFULL) | (val & 0xFFFF);
+-        else if (access_size == 4) *dst = val & 0xFFFFFFFF;
+-        else *dst = val;
+-        ctx->Rip += prefix_len + 1 + modrm_len;
+-        g_apu_mmio_read_count++;
+-        return true;
+-    }
+-
+-    /* MOVZX r32, r/m8 (0F B6) */
+-    if (opcode[0] == 0x0F && opcode[1] == 0xB6) {
+-        access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 2, rex_b);
+-        int reg = ((opcode[2] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t val = mcpx_apu_mmio_read(g_apu_state, mmio_offset, 1);
+-        *ctx_reg64(ctx, reg) = val & 0xFF;
+-        ctx->Rip += prefix_len + 2 + modrm_len;
+-        g_apu_mmio_read_count++;
+-        return true;
+-    }
+-
+-    /* MOVZX r32, r/m16 (0F B7) */
+-    if (opcode[0] == 0x0F && opcode[1] == 0xB7) {
+-        access_size = 2;
+-        int modrm_len = decode_modrm_len(opcode + 2, rex_b);
+-        int reg = ((opcode[2] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t val = mcpx_apu_mmio_read(g_apu_state, mmio_offset, 2);
+-        *ctx_reg64(ctx, reg) = val & 0xFFFF;
+-        ctx->Rip += prefix_len + 2 + modrm_len;
+-        g_apu_mmio_read_count++;
+-        return true;
+-    }
+-
+-    /* TEST r/m, r (84/85) - read */
+-    if (opcode[0] == 0x85 || opcode[0] == 0x84) {
+-        if (opcode[0] == 0x84) access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t mem_val = mcpx_apu_mmio_read(g_apu_state, mmio_offset, access_size);
+-        uint64_t reg_val = *ctx_reg64(ctx, reg);
+-        uint64_t result = mem_val & reg_val;
+-        ctx->EFlags &= ~(0x0001 | 0x0040 | 0x0080 | 0x0800);
+-        if (result == 0) ctx->EFlags |= 0x0040;
+-        if (result & (1ULL << (access_size * 8 - 1))) ctx->EFlags |= 0x0080;
+-        ctx->Rip += prefix_len + 1 + modrm_len;
+-        g_apu_mmio_read_count++;
+-        return true;
+-    }
+-
+-    /* CMP r/m, r (38/39) */
+-    if (opcode[0] == 0x39 || opcode[0] == 0x38) {
+-        if (opcode[0] == 0x38) access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t mem_val = mcpx_apu_mmio_read(g_apu_state, mmio_offset, access_size);
+-        uint64_t reg_val = *ctx_reg64(ctx, reg);
+-        if (access_size <= 4) {
+-            mem_val &= (1ULL << (access_size * 8)) - 1;
+-            reg_val &= (1ULL << (access_size * 8)) - 1;
+-        }
+-        uint64_t result = mem_val - reg_val;
+-        ctx->EFlags &= ~(0x0001 | 0x0040 | 0x0080 | 0x0800);
+-        if (result == 0) ctx->EFlags |= 0x0040;
+-        if (mem_val < reg_val) ctx->EFlags |= 0x0001;
+-        if (result & (1ULL << (access_size * 8 - 1))) ctx->EFlags |= 0x0080;
+-        ctx->Rip += prefix_len + 1 + modrm_len;
+-        g_apu_mmio_read_count++;
+-        return true;
+-    }
+-
+-    /* OR r/m, r (08/09) */
+-    if (opcode[0] == 0x09 || opcode[0] == 0x08) {
+-        if (opcode[0] == 0x08) access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t mem_val = mcpx_apu_mmio_read(g_apu_state, mmio_offset, access_size);
+-        uint64_t reg_val = *ctx_reg64(ctx, reg);
+-        mcpx_apu_mmio_write(g_apu_state, mmio_offset, mem_val | reg_val, access_size);
+-        ctx->Rip += prefix_len + 1 + modrm_len;
+-        g_apu_mmio_write_count++;
+-        return true;
+-    }
+-
+-    /* AND r/m, r (20/21) */
+-    if (opcode[0] == 0x21 || opcode[0] == 0x20) {
+-        if (opcode[0] == 0x20) access_size = 1;
+-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
+-        uint64_t mem_val = mcpx_apu_mmio_read(g_apu_state, mmio_offset, access_size);
+-        uint64_t reg_val = *ctx_reg64(ctx, reg);
+-        mcpx_apu_mmio_write(g_apu_state, mmio_offset, mem_val & reg_val, access_size);
+-        ctx->Rip += prefix_len + 1 + modrm_len;
+-        g_apu_mmio_write_count++;
++    if (mmio_emulate(ctx, mmio_offset, g_apu_state, apu_mmio_rd_cb, apu_mmio_wr_cb))
+         return true;
+-    }
+ 
+     /* Unrecognized */
+     g_apu_mmio_decode_fail++;

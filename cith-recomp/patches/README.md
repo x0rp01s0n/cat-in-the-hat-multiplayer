@@ -447,6 +447,15 @@ both SDL and Win32 backends (cleared on focus loss and resize), used for the
 host right-click kick menu in Multiplayer lobbies and right-click back in the
 Gallery.
 
+## APU MMIO instruction decoder (Windows)
+
+`recomp-toolkit-zzzzzzzzzzzzzzzzz-apu-mmio-decode.patch` switches
+`apu_decode_and_handle()` in `src/apu/apu_mmio_hook.c` to the shared
+`mmio_emulate()` decoder in `src/platform/mmio_decode.h`. Zig/Clang 19 emits
+`F7 /0` (`test dword ptr [mem], imm32`) when polling APU registers at
+`0xFE802000`; the old inline decoder did not handle `F6`/`F7` and crashed on
+launch with `0xC0000005`.
+
 ## Open fishbowl artifact
 
 The Grandfather Clock fishbowl is drawn in two blended passes. The first
