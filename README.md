@@ -1,4 +1,4 @@
-<img width="3600" height="1632" alt="cat-coop-banner" src="https://github.com/user-attachments/assets/ae6ffaa1-ed7c-4587-9a78-16613e0762af" />
+<img width="3600" height="1632" alt="cat-coop-banner" src="https://github.com/user-attachments/assets/2014a15c-888f-43b9-b0c7-9d140e147a52" />
 
 # The Cat in the Hat Co-op
 
