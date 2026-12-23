@@ -336,7 +336,7 @@ void __wrap_sub_000792E0(void)
     cith_hud_dialogue_begin();
     if (HLE_MEM32(g_esp) == FRAME_OVERLAY_RETURN && level_ready() && !host_paused &&
         !pal_pause_menu_open() && row != 4 && row != 11 &&
-        pal_dialogue_draw(__real_sub_000792E0, pal_boss_local_dialogue())) {
+        pal_dialogue_draw(__real_sub_000792E0, pal_boss_local_dialogue() || HLE_MEM32(CURRENT_LEVEL) == PAL_HOUSE)) {
         cith_hud_dialogue_end();
         g_esp += 4; /* The direct-call wrapper still owns the original return word. */
         return;
@@ -1060,7 +1060,7 @@ void pal_session_poll_attachment(void)
     if (current_slot != 0 && HLE_MEM32(CURRENT_LEVEL) != 0) {
         entered_gameplay = true;
         guest_frontend_entering = false;
-        if (guest_start_mode == 1u &&
+        if (guest_start_mode != 0u &&
             (HLE_MEM32(CURRENT_LEVEL) >= 3u || HLE_MEM32(HOUSE_STATE) >= HOUSE_WAITING))
             guest_start_mode = 0u;
     }
@@ -1070,7 +1070,10 @@ void pal_session_poll_attachment(void)
     if (!lobby_guest || current_slot != GUEST) return;
     const uint32_t level = HLE_MEM32(CURRENT_LEVEL);
     if ((level && level != PAL_HOUSE) || !level_ready()) return;
-    if (!level && guest_frontend_entering) return;
+    if (!level && guest_frontend_entering) {
+        if (guest_start_mode == 2u) pal_campaign_receive();
+        return;
+    }
     const uint64_t now = milliseconds();
     if (now && now < poll_next_read) return;
     poll_next_read = now + 50;
@@ -1408,12 +1411,20 @@ void __wrap_hle_CITH_InputButtonQuery(void)
     /* Includes stock skip/previous controls, but only for the guest's hidden boss pages. */
     if (pc >= CITH_VA_0007A69A && pc <= FISH_CONTINUE && HLE_ARG(0) == 0 && HLE_ARG(2) == 2 &&
         pal_dialogue_synced() && pal_boss_local_dialogue()) HLE_RETURN(0);
-    /* Finish the guest's own portrait pages only once the host has entered a level. */
-    if ((pc == FISH_SHOW_PAGE || pc == FISH_NEXT_PAGE || pc == FISH_CONTINUE) &&
-        HLE_ARG(0) == 0 && HLE_ARG(1) == 1 && HLE_ARG(2) == 2 &&
-        session_slot() == GUEST && HLE_MEM32(CURRENT_LEVEL) == PAL_HOUSE && level_ready() &&
+    /* House Fish dialogue is host-authoritative: suppress guest advance/skip while the
+     * host's dialogue is active, and auto-close the guest's hidden local pages once the
+     * host finishes the dialogue or enters a level. */
+    if (session_slot() == GUEST && HLE_MEM32(CURRENT_LEVEL) == PAL_HOUSE && level_ready() &&
         hle_var_CITH_DialogueState && HLE_MEM32(hle_var_CITH_DialogueState) == DIALOGUE_VISIBLE &&
-        cith_house_fish_dialogue() && pending_portal().sequence) HLE_RETURN(2);
+        cith_house_fish_dialogue()) {
+        if ((pc == FISH_SHOW_PAGE || pc == FISH_NEXT_PAGE || pc == FISH_CONTINUE) &&
+            HLE_ARG(0) == 0 && HLE_ARG(1) == 1 && HLE_ARG(2) == 2 &&
+            ((pal_dialogue_synced() && !pal_dialogue_host_active()) || pending_portal().sequence))
+            HLE_RETURN(2);
+        if (pc >= CITH_VA_0007A69A && pc <= FISH_CONTINUE && HLE_ARG(0) == 0 && HLE_ARG(2) == 2 &&
+            pal_dialogue_host_active())
+            HLE_RETURN(0);
+    }
     int pressed;
     const int role = session_slot();
     const bool qa_host_portal = role == HOST && qa_route_level >= 3 && HLE_MEM32(CURRENT_LEVEL) == PAL_HOUSE;

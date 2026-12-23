@@ -339,6 +339,24 @@ namespace
         return win && glfwGetWindowMonitor(win) != nullptr;
     }
 
+    bool g_vsyncWanted = false;
+
+    void reapplyVsyncIfEnabled()
+    {
+        if (!IsWindowReady())
+            return;
+        if (g_vsyncWanted)
+        {
+            SetWindowState(FLAG_VSYNC_HINT);
+            glfwSwapInterval(1);
+        }
+        else
+        {
+            ClearWindowState(FLAG_VSYNC_HINT);
+            glfwSwapInterval(0);
+        }
+    }
+
     void setDesktopFullscreen(bool on)
     {
         GLFWwindow *win = glfwWindow();
@@ -366,6 +384,7 @@ namespace
             glfwSetWindowMonitor(win, nullptr, s_restoreX, s_restoreY, std::max(640, s_restoreW), std::max(480, s_restoreH),
                                  0);
         }
+        reapplyVsyncIfEnabled();
     }
 
     void applyDisplaySettingsLive(bool fullscreen, bool widescreen16x9, int presetIndex, bool saveToDisk = true)
@@ -402,6 +421,7 @@ namespace
                 else
                     winH = static_cast<int>(std::lround(static_cast<double>(winW) / aspect));
                 SetWindowSize(std::max(640, winW), std::max(480, winH));
+                reapplyVsyncIfEnabled();
             }
         }
     }
@@ -1050,9 +1070,15 @@ namespace
         // throttles swaps of a hidden window to 1 Hz.
         if (const char *vs = std::getenv("CITH_PS2_VSYNC"); !(vs && vs[0] == '0'))
         {
+            g_vsyncWanted = true;
             SetWindowState(FLAG_VSYNC_HINT);
+            glfwSwapInterval(1);
             SetTargetFPS(240);
             static_cast<UiState *>(ud)->vsyncOn = true;
+        }
+        else
+        {
+            g_vsyncWanted = false;
         }
         const auto &cfg = cith::settings();
         applyDisplaySettingsLive(cfg.fullscreen, cfg.widescreen16x9, cfg.renderPresetIndex, false);
@@ -1116,30 +1142,9 @@ namespace
             st.measuredGameFps = static_cast<float>(gameFlips / dt);
             if (st.vsyncOn)
             {
-                if (cith::bridge().inFmv.load(std::memory_order_relaxed) || st.measuredGameFps < 1.0f)
-                {
-                    st.slowVsyncWindows = 0;
-                }
-                else
-                {
-                    const int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
-                    const double hostFps = st.hostFrames / dt;
-                    // Only disable vsync for the virtual-display half-refresh bug (~30 FPS on 60 Hz).
-                    const bool halfRefresh = (refresh >= 55 && refresh <= 65 &&
-                                              hostFps > 20.0 && hostFps < 35.0 &&
-                                              st.measuredGameFps >= 20.0f && st.measuredGameFps < 35.0f);
-                    st.slowVsyncWindows = halfRefresh ? st.slowVsyncWindows + 1 : 0;
-                    if (st.slowVsyncWindows >= 3)
-                    {
-                        ClearWindowState(FLAG_VSYNC_HINT);
-                        SetTargetFPS(0);
-                        st.selfPace = true;
-                        st.vsyncOn = false;
-                        std::fprintf(stderr, "[cith] vsync off: %.1f presents/s on a %d Hz display, timer pacing instead\n",
-                                     hostFps, refresh);
-                        std::fflush(stderr);
-                    }
-                }
+                // Keep VSync active rather than permanently disabling it during transient
+                // gameplay FPS dips (which caused persistent tearing on Windows).
+                st.slowVsyncWindows = 0;
             }
             if (st.benchLog)
             {

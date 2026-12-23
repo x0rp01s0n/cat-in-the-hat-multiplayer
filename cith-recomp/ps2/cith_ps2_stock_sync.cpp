@@ -882,7 +882,8 @@ namespace cith
             {
                 HubPoseWire wire{};
                 std::memcpy(wire.magic, "HUBX", 4);
-                wire.visible = 1u;
+                const uint32_t hubState = (kVa_HUB_State != 0u) ? r32(rdram, kVa_HUB_State) : 0u;
+                wire.visible = (hubState >= kHubWaitingState && hubState <= kHubConfirmState) ? 1u : 0u;
                 wire.portal_visit = g_confirmedPortalVisit;
                 // Xbox publish_house: while walking forward, the node being walked to.
                 uint32_t nodeIdx = hubNodeId(rdram, kVa_HUB_pCurrentNode != 0u ? r32(rdram, kVa_HUB_pCurrentNode) : 0u);
@@ -3916,19 +3917,23 @@ namespace cith
         uint32_t dlgAttempt = 0u;
         if (!computeDialogueVisit(rdram, curLvl, curRoom, dlgAttempt))
             return false;
-        return pal_dialogue_draw(drawStock, pal_boss_local_dialogue());
+        return pal_dialogue_draw(drawStock, pal_boss_local_dialogue() || curLvl == kHouseLevel);
     }
 
     bool stockSyncOnDialogueButton(uint8_t *rdram, uint32_t port, uint32_t btnMask, uint32_t mode, int *outPressed)
     {
         g_rdram = rdram;
-        if (port == 0u && btnMask == 0x40u && mode == 2u && pal_boss_confirm_dialogue())
+        const bool inHouse = (currentRole() == 2 && kVa_MAIN_uCurLevel != 0u &&
+                              r32(rdram, kVa_MAIN_uCurLevel) == kHouseLevel);
+        if (port == 0u && btnMask == 0x40u && mode == 2u &&
+            (pal_boss_confirm_dialogue() || (inHouse && pal_dialogue_synced() && !pal_dialogue_host_active())))
         {
             if (outPressed)
                 *outPressed = 1;
             return true;
         }
-        if (port == 0u && mode == 2u && pal_dialogue_synced() && pal_boss_local_dialogue())
+        if (port == 0u && mode == 2u &&
+            ((pal_dialogue_synced() && pal_boss_local_dialogue()) || (inHouse && pal_dialogue_host_active())))
         {
             if (outPressed)
                 *outPressed = 0;

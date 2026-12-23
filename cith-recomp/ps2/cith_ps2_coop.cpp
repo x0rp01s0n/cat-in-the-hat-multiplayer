@@ -789,7 +789,7 @@ namespace cith
                 if (curLvl != 0u)
                 {
                     g_guestFrontendEntering = false;
-                    if (g_guestStartMode == 1u &&
+                    if (g_guestStartMode != 0u &&
                         (curLvl >= 3u || (kVa_HUB_State != 0u && rd32(rdram, kVa_HUB_State) >= 10u)))
                         g_guestStartMode = 0u;
                 }

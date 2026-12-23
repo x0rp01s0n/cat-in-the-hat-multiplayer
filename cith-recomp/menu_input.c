@@ -97,6 +97,7 @@ void cith_house_dialogue_continue_caption(float x, float y, float width)
 }
 
 #ifdef CITH_COOP_DIRECT_HOOKS
+#include "pal-dialogue.h"
 void __wrap_hle_CITH_DialogueUpdate(void);
 void __real_hle_CITH_DialogueUpdate(void);
 HLE_EXPORT(CITH_DialogueUpdate) { __wrap_hle_CITH_DialogueUpdate(); }
@@ -117,7 +118,11 @@ HLE_EXPORT(CITH_DialogueUpdate)
 
     if (!visible || !cith_house_fish_dialogue()) {
         dialogue.width = 0;
-    } else if (dialogue.width > 0 && GetTickCount64() - dialogue.drawn_at < 150u) {
+    } else if (dialogue.width > 0 && GetTickCount64() - dialogue.drawn_at < 150u
+#ifdef CITH_COOP_DIRECT_HOOKS
+               && !pal_dialogue_host_active()
+#endif
+    ) {
         float x, y;
         recomp_menu_click_active(hle_var_CITH_DialogueState);
         if (recomp_menu_take_click(&x, &y)) {

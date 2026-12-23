@@ -7,6 +7,7 @@
 void pal_dialogue_poll(int role, uint32_t level, uint32_t visit, uint32_t attempt, uint64_t now, bool connected);
 void pal_dialogue_publish(bool victory_done);
 bool pal_dialogue_synced(void);
+bool pal_dialogue_host_active(void);
 bool pal_dialogue_victory_done(void);
 bool pal_dialogue_draw(void (*draw_stock)(void), bool replace_local);
 bool pal_dialogue_visible(void);

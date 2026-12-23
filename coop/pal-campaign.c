@@ -87,6 +87,22 @@ void pal_campaign_publish(void)
     if (pal_fclose(file) == 0 && wrote && pal_replace_file(temporary, output)) previous = snapshot;
 }
 
+static bool campaign_needs_reapply(const Campaign *c)
+{
+    /* Re-apply only if StartNewGameInit / SAVEGAME_reset_substate cleared save RAM
+     * back to zero; never overwrite live gameplay progress (e.g. local score bumps). */
+    uint16_t live_story[2] = {0, 0};
+    uint8_t live_tut[2] = {0, 0};
+    memcpy(live_story, CAMP_PTR(STORY, 0xBC), sizeof live_story);
+    memcpy(live_tut, CAMP_PTR(HOUSE_TUTORIAL, 0xB9), sizeof live_tut);
+    if ((c->story[0] != 0 || c->story[1] != 0) && live_story[0] == 0 && live_story[1] == 0)
+        return true;
+    if ((c->house_tutorial[0] != 0 && live_tut[0] == 0) ||
+        (c->house_tutorial[1] != 0 && live_tut[1] == 0))
+        return true;
+    return false;
+}
+
 bool pal_campaign_receive(void)
 {
     sync_campaign_epoch();
@@ -101,7 +117,7 @@ bool pal_campaign_receive(void)
                        !memcmp(snapshot.magic, "XCG1", sizeof snapshot.magic);
     pal_fclose(file);
     if (!valid) return false;
-    if (!memcmp(&snapshot, &previous, sizeof snapshot)) return true;
+    if (!memcmp(&snapshot, &previous, sizeof snapshot) && !campaign_needs_reapply(&snapshot)) return true;
 
     /* Story also indexes the stock campaign table. Keep individual unknown fields local. */
     for (unsigned i = 0; i < 2; ++i)

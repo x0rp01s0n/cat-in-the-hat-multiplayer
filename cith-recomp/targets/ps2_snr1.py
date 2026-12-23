@@ -771,6 +771,7 @@ def emit_ps2_cith_headers(info: Ps2ElfInfo, out_dir: Path) -> Tuple[Path, Path]:
         "SAVEGAME_ResetToRestartPointSnapshot",
         "SAVEGAME_SetRestartPoint",
         "SAVEGAME_GetRestartPoint",
+        "SAVEGAME_InitLoadedTree",
         "SAVEGAME_IsBossDefeated",
         "SAVEGAME_SetBossDefeated",
         "SAVEGAME_FileInfo",

@@ -56,6 +56,7 @@ static inline uint8_t read8(uint32_t address)
 #endif
 
 enum { HOST = 1, GUEST, INTRO = 1, ACTIVE, WIPE, RETRY };
+enum { INTRO_TUTORIAL = 0, INTRO_ORBIT_MIN = 1, INTRO_ORBIT_MAX = 253, INTRO_ORBIT_DONE = 254 };
 enum { COMMS_OPENING = 1, COMMS_VISIBLE, COMMS_CLOSING };
 enum { SPIN_FORWARD = 1, SPIN_REVERSE, SPIN_MASK = 3, FINALE_COLLECTED_FLAG = 4 };
 enum { SWEEP_OPEN = 1, SWEEP_RETIRING };
@@ -248,7 +249,7 @@ static unsigned opening_count, victory_count;
 static bool opening_done, loss_done, connected, waiting_wipe, guest_wipe, guest_victory_done;
 static uint32_t attempt, guest_attempt, retired_attempt, arena;
 static int role;
-static uint64_t waiting_since, next_read;
+static uint64_t waiting_since, next_read, host_frame_time;
 static BossMotion motion;
 static uint32_t transition, transition_seed, applied_transition, motion_serial;
 static uint32_t reported_hit, confirmed_hit;
@@ -361,14 +362,39 @@ static bool in_arena(void)
     return arena && arena == read32(LEVEL);
 }
 
+static bool pending_message(Message message);
+
+static uint8_t host_intro_progress(void)
+{
+    if (arena_tutorial.text && pending_message(arena_tutorial))
+        return INTRO_TUTORIAL;
+    if (opening_count != 0)
+        return INTRO_ORBIT_DONE;
+    const uint32_t entry = read32(PHASE_ENTRY);
+    if (entry && read32(entry) == 0) {
+        const float rem = read_float(PHASE_TIME);
+        if (rem > 0.f && isfinite(rem)) {
+            int q = (int)lroundf(rem * 20.f);
+            if (q < 0) q = 0;
+            if (q > (INTRO_ORBIT_MAX - INTRO_ORBIT_MIN)) q = INTRO_ORBIT_MAX - INTRO_ORBIT_MIN;
+            return (uint8_t)(INTRO_ORBIT_MIN + q);
+        }
+    }
+    return INTRO_ORBIT_DONE;
+}
+
 static void publish_stage(unsigned stage)
 {
+    const bool stage_changed = (local.stage != stage || sent.visit != local.visit ||
+                                sent.attempt != local.attempt || sent.level != local.level);
     local.stage = stage;
+    local.reserved = (stage == INTRO) ? host_intro_progress() : 0u;
     if (!local.visit || !paths() || !memcmp(&local, &sent, sizeof local)) return;
     if (write_record(path, temporary, &local, sizeof local)) {
         sent = local;
-        fprintf(stderr, "coop boss: level=%u visit=%u attempt=%u stage=%u\n",
-                local.level, local.visit, local.attempt, local.stage);
+        if (stage_changed)
+            fprintf(stderr, "coop boss: level=%u visit=%u attempt=%u stage=%u\n",
+                    local.level, local.visit, local.attempt, local.stage);
     }
 }
 
@@ -768,8 +794,11 @@ void pal_boss_poll(int seat_role, uint32_t level, uint32_t visit, uint64_t now, 
                 funnel_window = funnel_total = funnel_sent = 0;
                 clap_playback = false;
                 clap_transition = 0;
+                host_frame_time = 0;
                 memset(&guest_hail, 0, sizeof guest_hail);
             }
+            if (memcmp(&frame, &host, sizeof frame) != 0 || host_frame_time == 0)
+                host_frame_time = now;
             host = frame;
         }
         if (host.stage == ACTIVE) {
@@ -789,6 +818,13 @@ static bool host_started_attempt(void)
 {
     return guest_attempt && host.attempt == guest_attempt && host.visit == local.visit &&
            host.level == arena && host.stage >= ACTIVE;
+}
+
+static bool host_finished_tutorial(void)
+{
+    return guest_attempt && host.attempt == guest_attempt && host.visit == local.visit &&
+           host.level == arena &&
+           (host.stage >= ACTIVE || (host.stage == INTRO && host.reserved >= INTRO_ORBIT_MIN));
 }
 
 uint32_t pal_boss_active_attempt(void)
@@ -1214,8 +1250,8 @@ static bool released_dialogue_is_active(void)
 {
     if (role != GUEST || !connected || !in_arena()) return false;
     if (guest_victory_released() && matching_active(victory, victory_count)) return true;
-    return host_started_attempt() &&
-           (active_message(arena_tutorial) || (!opening_done && matching_active(openings, opening_count)));
+    if (host_finished_tutorial() && active_message(arena_tutorial)) return true;
+    return host_started_attempt() && (!opening_done && matching_active(openings, opening_count));
 }
 
 static bool boss_on_dialogue_update_pre(void)
@@ -1283,7 +1319,7 @@ static void boss_on_init(void)
     opening_done = loss_done = waiting_wipe = guest_wipe = guest_victory_done = false;
     arena_tutorial = loss = (Message){0};
     guest_attempt = 0;
-    next_read = waiting_since = 0;
+    next_read = waiting_since = host_frame_time = 0;
     host = (BossFrame){0};
     motion = (BossMotion){0};
     transition = transition_seed = applied_transition = motion_serial = reported_hit = confirmed_hit = 0;
@@ -1337,11 +1373,34 @@ static void boss_on_step_pre(PalBossStepFrame *st)
     }
     const bool hold = enabled && opening_count && !guest_wipe &&
                       (role == GUEST ? pal_boss_hold_cat() : !opening_done && !waiting_wipe);
-    if (enabled && role == GUEST && connected && host_started_attempt() && arena_tutorial.text &&
-        !read32(COMMS_STATE) && !read32(COMMS_QUEUE)) {
+    if (enabled && role == GUEST && connected && !read32(COMMS_STATE) && !read32(COMMS_QUEUE)) {
         const uint32_t entry = read32(PHASE_ENTRY);
-        /* End the guest's remaining entrance countdown, not its native setup. */
-        if (entry && read32(entry) == 0) write_float(PHASE_TIME, 0.f);
+        if (entry && read32(entry) == 0) {
+            if (host_started_attempt()) {
+                /* Host already started the fight: end the guest's remaining entrance countdown. */
+                write_float(PHASE_TIME, 0.f);
+            } else if (!opening_count && host_finished_tutorial()) {
+                /* Orbit around Quinn's machine in sync with the host, accelerating up to 4x when behind. */
+                const float raw_dt = read_float(GAME_DT);
+                const float dt = (raw_dt > 0.f && isfinite(raw_dt)) ? fminf(.1f, raw_dt) : (1.f / 60.f);
+                const float local_t = read_float(PHASE_TIME);
+                if (host.reserved == INTRO_ORBIT_DONE) {
+                    if (local_t > dt)
+                        write_float(PHASE_TIME, fmaxf(0.f, local_t - dt * 3.f));
+                } else if (host.reserved >= INTRO_ORBIT_MIN && host.reserved <= INTRO_ORBIT_MAX) {
+                    const float sample_rem = (float)(host.reserved - INTRO_ORBIT_MIN) * 0.05f;
+                    const float elapsed = (frame_time >= host_frame_time)
+                                              ? (float)(frame_time - host_frame_time) * 0.001f : 0.f;
+                    const float host_rem = fmaxf(0.f, sample_rem - fminf(elapsed, 0.5f));
+                    if (local_t > host_rem + 0.05f) {
+                        const float extra = fminf(dt * 3.f, local_t - host_rem);
+                        write_float(PHASE_TIME, fmaxf(dt + 0.001f, local_t - extra));
+                    } else if (local_t <= dt && host_rem > dt) {
+                        write_float(PHASE_TIME, dt + 0.001f);
+                    }
+                }
+            }
+        }
     }
     const uint32_t table = hold ? read32(STATE_TABLE) : 0;
     const uint32_t previous = table ? read32(table + 0xC) : 0;

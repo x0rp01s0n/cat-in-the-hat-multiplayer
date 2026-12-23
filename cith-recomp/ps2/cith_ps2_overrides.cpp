@@ -404,6 +404,7 @@ namespace
     PS2Runtime::RecompiledFunction g_orig_LVLEXIT_LevelExitControl = nullptr;
     PS2Runtime::RecompiledFunction g_orig_PLAYERWEAPON_HandleEnemyPickupCollisions = nullptr;
     PS2Runtime::RecompiledFunction g_orig_SAVEGAME_Init = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_SAVEGAME_InitLoadedTree = nullptr;
     PS2Runtime::RecompiledFunction g_orig_SAVEGAME_InitialScreen = nullptr;
     PS2Runtime::RecompiledFunction g_orig_SAVEGAME_CalculatePercentageComplete = nullptr;
     PS2Runtime::RecompiledFunction g_orig_CAMERA_GenerateMatrix = nullptr;
@@ -411,6 +412,7 @@ namespace
     bool g_savedAutoSaveSuppressFlag = false;
     uint32_t g_savedAutoSaveSuppressVal = 0u;
     std::vector<uint32_t> g_cameraGenFrames;
+    PS2Runtime::RecompiledFunction g_orig_HUB_Init = nullptr;
     PS2Runtime::RecompiledFunction g_orig_HUB_UpdateStates = nullptr;
     PS2Runtime::RecompiledFunction g_orig_HUB_GalleryHandler = nullptr;
     PS2Runtime::RecompiledFunction g_orig_HUB_GalleryRender = nullptr;
@@ -543,6 +545,7 @@ namespace
     std::vector<HookRenderBubblesFrame> g_weaponBubblesFrames;
     std::vector<uint32_t> g_shadowRenderFrames;
     std::vector<uint32_t> g_feLoadClickFrames;
+    std::vector<uint32_t> g_initLoadedTreeFrames;
     std::vector<uint32_t> g_mainRenderFrames;
     uint64_t g_mainRenderSeq = 0u;
     std::atomic<uint64_t> g_saveUpdateFrameSeq{0u};
@@ -7520,6 +7523,37 @@ namespace
         }
     }
 
+    void hook_SAVEGAME_InitLoadedTree(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kVa_SAVEGAME_InitLoadedTree)
+            g_initLoadedTreeFrames.push_back(getRegU32(ctx, 31));
+        if (g_orig_SAVEGAME_InitLoadedTree)
+            g_orig_SAVEGAME_InitLoadedTree(rdram, ctx, runtime);
+        if (!g_initLoadedTreeFrames.empty() && ctx->pc == g_initLoadedTreeFrames.back())
+        {
+            g_initLoadedTreeFrames.pop_back();
+            // Publish the actually loaded save tree for Guests entering from the Frontend Load menu.
+            if (pal_net_role() == 1 && kVa_MAIN_uCurLevel != 0u && rd32(rdram, kVa_MAIN_uCurLevel) == 0u)
+            {
+                cith::stockSyncPublishCampaignNow(rdram);
+                cith::coopPublishFrontendStart(2u);
+            }
+        }
+    }
+
+    void hook_HUB_Init(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kVa_HUB_Init && runtime &&
+            cith::coopRole() == 2 && cith::coopGuestStartMode() != 1u)
+        {
+            // Ensure the Host's loaded save flags (including Quinn intro completion) are applied
+            // to guest RAM before HUB_Init decides whether to play the New Game intro cutscene.
+            cith::stockSyncPullCampaignBeforeLevelLoad(rdram, *runtime);
+        }
+        if (g_orig_HUB_Init)
+            g_orig_HUB_Init(rdram, ctx, runtime);
+    }
+
     void hook_HUB_UpdateStates(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == kVa_HUB_UpdateStates)
@@ -7900,12 +7934,7 @@ namespace
         if (g_orig_FRONTEND_LoadGameClick)
             g_orig_FRONTEND_LoadGameClick(rdram, ctx, runtime);
         if (!g_feLoadClickFrames.empty() && ctx->pc == g_feLoadClickFrames.back())
-        {
             g_feLoadClickFrames.pop_back();
-            cith::stockSyncPublishCampaignNow(rdram);
-            if (pal_net_role() == 1)
-                cith::coopPublishFrontendStart(2u);
-        }
     }
 
     void hook_FRONTEND_HandleMenu(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -8691,6 +8720,7 @@ namespace
         hookWrap(runtime, kVa_LVLEXIT_LevelExitControl, g_orig_LVLEXIT_LevelExitControl, hook_LVLEXIT_LevelExitControl);
         hookWrap(runtime, kVa_PLAYERWEAPON_HandleEnemyPickupCollisions, g_orig_PLAYERWEAPON_HandleEnemyPickupCollisions, hook_PLAYERWEAPON_HandleEnemyPickupCollisions);
         hookWrap(runtime, kVa_SAVEGAME_Init, g_orig_SAVEGAME_Init, hook_SAVEGAME_Init);
+        hookWrap(runtime, kVa_SAVEGAME_InitLoadedTree, g_orig_SAVEGAME_InitLoadedTree, hook_SAVEGAME_InitLoadedTree);
         hookWrap(runtime, kVa_SAVEGAME_InitialScreen, g_orig_SAVEGAME_InitialScreen, hook_SAVEGAME_InitialScreen);
         hookWrap(runtime, kVa_SAVEGAME_CalculatePercentageComplete, g_orig_SAVEGAME_CalculatePercentageComplete, hook_SAVEGAME_CalculatePercentageComplete);
         hookWrap(runtime, kVa_CAMERA_GenerateMatrix, g_orig_CAMERA_GenerateMatrix, hook_CAMERA_GenerateMatrix);
@@ -8756,6 +8786,7 @@ namespace
         hookWrap(runtime, kVa_FRONTEND_UpdateLoadState, g_orig_FRONTEND_UpdateLoadState, hook_FRONTEND_UpdateLoadState);
         hookWrap(runtime, kVa_FRONTEND_LoadGameClick, g_orig_FRONTEND_LoadGameClick, hook_FRONTEND_LoadGameClick);
         hookWrap(runtime, kVa_HUB_RenderDisplayData, g_orig_HUB_RenderDisplayData, hook_HUB_RenderDisplayData);
+        hookWrap(runtime, kVa_HUB_Init, g_orig_HUB_Init, hook_HUB_Init);
         hookWrap(runtime, kVa_HUB_UpdateStates, g_orig_HUB_UpdateStates, hook_HUB_UpdateStates);
         hookWrap(runtime, kVa_HUB_GalleryHandler, g_orig_HUB_GalleryHandler, hook_HUB_GalleryHandler);
         hookWrap(runtime, kVa_HUB_GalleryRender, g_orig_HUB_GalleryRender, hook_HUB_GalleryRender);

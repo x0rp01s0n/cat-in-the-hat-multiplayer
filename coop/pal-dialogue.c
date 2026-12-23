@@ -365,6 +365,11 @@ bool pal_dialogue_synced(void)
     return role == GUEST && received.visit != 0;
 }
 
+bool pal_dialogue_host_active(void)
+{
+    return role == GUEST && received.visit != 0 && received.length != 0;
+}
+
 bool pal_dialogue_victory_done(void)
 {
     return pal_dialogue_synced() && (received.flags & VICTORY_DONE);

@@ -705,6 +705,7 @@ namespace
         // before/after the op (and its FBO texture source) at native 640x512.
         uint32_t dumpId = 0;
         bool dumpSnap = false;
+        bool selfFeedbackBarrier = false;
     };
 
     // EE staging hand-off: try to pass staged vertices to the render thread from this size on,
@@ -811,11 +812,11 @@ namespace
                                         op.kind == GlOp::Kind::MenuQuads2D ||
                                         op.kind == GlOp::Kind::CompositePreview2D ||
                                         op.kind == GlOp::Kind::CustomSprite3D);
-                const bool selfFeedback = (op.state.tme != 0u && (op.state.texHandle & kFboSelfFlag) != 0u);
                 if (op.kind == GlOp::Kind::Draw &&
-                    !selfFeedback &&
+                    !op.selfFeedbackBarrier &&
                     !ops.empty() &&
                     ops.back().kind == GlOp::Kind::Draw &&
+                    !ops.back().selfFeedbackBarrier &&
                     ops.back().state == op.state &&
                     ops.back().firstVertex + ops.back().vertexCount == vertBase + op.firstVertex)
                 {
@@ -2003,10 +2004,18 @@ void main()
 
             syncRenderTargetFromVram(state.context);
             const size_t dumpOpsBefore = m_eeStaging.ops.size();
-            const bool selfFeedback = (glState.tme != 0u && (glState.texHandle & kFboSelfFlag) != 0u);
-            if (!selfFeedback &&
+            // Self-sampling 2D sprites (e.g. LENSFLARE_GetFlareAlpha in-place alpha pyramid)
+            // sample pixels written by the previous sprite and need per-sprite FBO resolve/snapshot.
+            // 3D refraction meshes (BLASTRING / HEATHAZE triangles & strips) all sample the same
+            // pre-pass scene framebuffer and must coalesce so each triangle doesn't trigger a
+            // full-resolution MSAA resolve or FBO copy.
+            const bool selfFeedbackBarrier =
+                (glState.tme != 0u && (glState.texHandle & kFboSelfFlag) != 0u &&
+                 state.prim.type == GS_PRIM_SPRITE);
+            if (!selfFeedbackBarrier &&
                 !m_eeStaging.ops.empty() &&
                 m_eeStaging.ops.back().kind == GlOp::Kind::Draw &&
+                !m_eeStaging.ops.back().selfFeedbackBarrier &&
                 ((state.stateVersion != 0u && state.stateVersion == m_lastDrawOpVersion) ||
                  m_eeStaging.ops.back().state == glState))
             {
@@ -2019,6 +2028,7 @@ void main()
                 op.state = glState;
                 op.firstVertex = firstV;
                 op.vertexCount = emitted;
+                op.selfFeedbackBarrier = selfFeedbackBarrier;
                 m_eeStaging.ops.push_back(op);
             }
             if (m_dumpActive.load(std::memory_order_relaxed))
@@ -2245,10 +2255,18 @@ void main()
             else
                 syncRenderTargetFromVram(state.context);
             const size_t dumpOpsBefore = m_eeStaging.ops.size();
-            const bool selfFeedback = (glState.tme != 0u && (glState.texHandle & kFboSelfFlag) != 0u);
-            if (!selfFeedback &&
+            // Self-sampling 2D sprites (e.g. LENSFLARE_GetFlareAlpha in-place alpha pyramid)
+            // sample pixels written by the previous sprite and need per-sprite FBO resolve/snapshot.
+            // 3D refraction meshes (BLASTRING / HEATHAZE triangles & strips) all sample the same
+            // pre-pass scene framebuffer and must coalesce so each triangle doesn't trigger a
+            // full-resolution MSAA resolve or FBO copy.
+            const bool selfFeedbackBarrier =
+                (glState.tme != 0u && (glState.texHandle & kFboSelfFlag) != 0u &&
+                 state.prim.type == GS_PRIM_SPRITE);
+            if (!selfFeedbackBarrier &&
                 !m_eeStaging.ops.empty() &&
                 m_eeStaging.ops.back().kind == GlOp::Kind::Draw &&
+                !m_eeStaging.ops.back().selfFeedbackBarrier &&
                 ((state.stateVersion != 0u && state.stateVersion == m_lastDrawOpVersion) ||
                  m_eeStaging.ops.back().state == glState))
             {
@@ -2261,6 +2279,7 @@ void main()
                 op.state = glState;
                 op.firstVertex = firstV;
                 op.vertexCount = emitCount;
+                op.selfFeedbackBarrier = selfFeedbackBarrier;
                 m_eeStaging.ops.push_back(op);
             }
             if (m_dumpActive.load(std::memory_order_relaxed))
