@@ -141,11 +141,6 @@ void __wrap_hle_CITH_PauseMenuHandleInput(void)
         if (consumed) return;
         owns_editor = false;
     }
-    if (HLE_ARG(0) == root_menu && active() && !owns_editor && !owns_lobby_settings && pal_net_role() == 1) {
-        float x, y;
-        if (recomp_menu_take_click(&x, &y) && pal_online_room_bar_click(370.f, 16.f, x * 640.f, y * 480.f))
-            return;
-    }
     __real_hle_CITH_PauseMenuHandleInput();
 }
 

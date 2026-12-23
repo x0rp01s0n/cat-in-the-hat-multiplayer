@@ -710,7 +710,9 @@ namespace
     // EE staging hand-off: try to pass staged vertices to the render thread from this size on,
     // and copy them over even if it has not taken the previous batch yet from kStagingForceVerts.
     constexpr size_t kStagingHandOffVerts = 8192u;
-    constexpr size_t kStagingForceVerts = 1u << 20;
+    constexpr size_t kStagingForceVerts = 256u << 10;
+    constexpr size_t kMaxSharedBatchVerts = 512u << 10;
+    constexpr size_t kMaxSharedBatchOps = 131072u;
 
     struct GlCommandBatch
     {
@@ -722,6 +724,23 @@ namespace
         std::vector<uint32_t> texDeletes;
         NoInitVector<uint8_t> blitPixels;
         std::vector<GlCatMaterialParams> catMaterials;
+
+        size_t totalVerts() const
+        {
+            return verts.size() + nativeVerts.size();
+        }
+
+        void shrinkIfOversized()
+        {
+            if (verts.capacity() > kMaxSharedBatchVerts * 2u)
+                NoInitVector<GlVertex>().swap(verts);
+            if (nativeVerts.capacity() > kMaxSharedBatchVerts * 2u)
+                NoInitVector<CithPs2NativeVu1Vert>().swap(nativeVerts);
+            if (nativeDraws.capacity() > kMaxSharedBatchOps * 2u)
+                std::vector<GlNativeVu1DrawParams>().swap(nativeDraws);
+            if (ops.capacity() > kMaxSharedBatchOps * 2u)
+                std::vector<GlOp>().swap(ops);
+        }
 
         bool empty() const
         {
@@ -2871,6 +2890,7 @@ void main()
             GSPresentationRequest req = request;
             const uint64_t benchT0 = benchNowUs();
             m_glBatch.clear();
+            m_glBatch.shrinkIfOversized();
             {
                 std::lock_guard<std::mutex> qlock(m_queueMutex);
                 g_benchLockUs.fetch_add(benchNowUs() - benchT0, std::memory_order_relaxed);
@@ -3434,10 +3454,12 @@ void main()
             batch.verts.clear();
             batch.nativeVerts.clear();
             batch.nativeDraws.clear();
+            batch.shrinkIfOversized();
             static std::atomic<bool> s_logged{false};
             if (!s_logged.exchange(true, std::memory_order_relaxed))
             {
-                std::fprintf(stderr, "[cith-gl] dropped superseded draw batch (>8M verts) to prevent OOM\n");
+                std::fprintf(stderr, "[cith-gl] dropped superseded draw batch (>%zu verts/%zu ops) to prevent OOM\n",
+                             kMaxSharedBatchVerts, kMaxSharedBatchOps);
                 std::fflush(stderr);
             }
         }
@@ -3450,24 +3472,33 @@ void main()
             m_cachedGlState.catMatSlot = 0u;
             if (m_eeStaging.empty())
                 return;
-            const bool mustCopy = force || m_eeStaging.verts.size() >= kStagingForceVerts;
+            const bool mustCopy = force || m_eeStaging.totalVerts() >= kStagingForceVerts ||
+                                  m_eeStaging.ops.size() >= kMaxSharedBatchOps;
             if (!mustCopy && !m_eeBatchTaken.load(std::memory_order_acquire))
                 return;
             std::lock_guard<std::mutex> qlock(m_queueMutex);
             if (m_shuttingDown.load(std::memory_order_acquire))
             {
                 m_eeStaging.clear();
+                m_eeStaging.shrinkIfOversized();
                 return;
             }
-            if (!force && m_eeBatch.verts.size() >= kMaxSharedBatchVerts)
+            if (!force && (m_eeBatch.totalVerts() >= kMaxSharedBatchVerts ||
+                           m_eeBatch.ops.size() >= kMaxSharedBatchOps))
             {
-                if (m_eeStaging.verts.size() >= kMaxSharedBatchVerts * 2u)
+                if (m_eeStaging.totalVerts() >= kMaxSharedBatchVerts * 2u ||
+                    m_eeStaging.ops.size() >= kMaxSharedBatchOps * 2u)
                     dropStaleDrawOps(m_eeStaging);
                 return;
             }
             if (mustCopy || m_eeBatch.empty())
             {
-                if (m_eeBatch.verts.size() >= kMaxSharedBatchVerts * 2u)
+                if (force && !m_eeBatchTaken.load(std::memory_order_acquire) &&
+                    (m_eeBatch.totalVerts() >= kMaxSharedBatchVerts ||
+                     m_eeBatch.ops.size() >= kMaxSharedBatchOps))
+                    dropStaleDrawOps(m_eeBatch);
+                else if (m_eeBatch.totalVerts() >= kMaxSharedBatchVerts * 2u ||
+                         m_eeBatch.ops.size() >= kMaxSharedBatchOps * 2u)
                     dropStaleDrawOps(m_eeBatch);
                 hashBeforeStagingClear();
                 m_eeBatch.appendFrom(m_eeStaging);
@@ -7042,7 +7073,6 @@ void main()
         uint32_t m_hashDraws = 0u, m_hashVerts = 0u, m_hashTexUploads = 0u;
         std::mutex m_queueMutex;
         std::atomic<bool> m_shuttingDown{false};
-        static constexpr size_t kMaxSharedBatchVerts = 4u << 20;
         std::array<uint64_t, 512> m_fbGpuWriteSeq{};
         std::array<uint64_t, 512> m_fbVramUploadSeq{};
         uint64_t m_fbSeqCounter = 1u;

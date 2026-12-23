@@ -1124,7 +1124,11 @@ namespace
                 {
                     const int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
                     const double hostFps = st.hostFrames / dt;
-                    st.slowVsyncWindows = (refresh >= 50 && hostFps < 0.8 * refresh) ? st.slowVsyncWindows + 1 : 0;
+                    // Only disable vsync for the virtual-display half-refresh bug (~30 FPS on 60 Hz).
+                    const bool halfRefresh = (refresh >= 55 && refresh <= 65 &&
+                                              hostFps > 20.0 && hostFps < 35.0 &&
+                                              st.measuredGameFps >= 20.0f && st.measuredGameFps < 35.0f);
+                    st.slowVsyncWindows = halfRefresh ? st.slowVsyncWindows + 1 : 0;
                     if (st.slowVsyncWindows >= 3)
                     {
                         ClearWindowState(FLAG_VSYNC_HINT);

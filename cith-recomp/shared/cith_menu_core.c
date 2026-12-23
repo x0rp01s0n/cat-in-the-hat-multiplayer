@@ -286,16 +286,23 @@ void cith_menu_core_record_draw(CithMenuCoreState *st,
         st->master_row_index = -1;
     }
 
-    /* Record clickable bottom footer prompts ("Enter : Select", "Esc : Back" / "Esc : Cancel"). */
+    /* Record clickable bottom footer prompts ("Enter : Select", "Esc : Back" / "Space : Select", "F : Back"). */
     if (start_y >= 340.0f && (ascii_contains_ci(str, len, ": ") || ascii_contains_ci(str, len, " :"))) {
-        if (ascii_contains_ci(str, len, "Esc")) {
+        if (ascii_contains_ci(str, len, "Esc") ||
+            ascii_contains_ci(str, len, "F :") ||
+            ascii_contains_ci(str, len, "F:")) {
             st->footer_back.valid = true;
             st->footer_back.x0 = map_x_wide(start_x - 10.0f, widescreen_compress_x);
             st->footer_back.y0 = start_y - 4.0f;
             st->footer_back.x1 = map_x_wide(start_x + total_w + 10.0f, widescreen_compress_x);
             st->footer_back.y1 = start_y + row_h + 4.0f;
             st->footer_back.stamp = stamp;
-        } else if (ascii_contains_ci(str, len, "Enter")) {
+        } else if (ascii_contains_ci(str, len, "Enter") ||
+                   ascii_contains_ci(str, len, "Space") ||
+                   ascii_contains_ci(str, len, "Leertaste") ||
+                   ascii_contains_ci(str, len, "Espace") ||
+                   ascii_contains_ci(str, len, "Espacio") ||
+                   ascii_contains_ci(str, len, "Spazio")) {
             st->footer_select.valid = true;
             st->footer_select.x0 = map_x_wide(start_x - 10.0f, widescreen_compress_x);
             st->footer_select.y0 = start_y - 4.0f;

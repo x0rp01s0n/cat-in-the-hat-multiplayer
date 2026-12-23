@@ -7,6 +7,8 @@
 #include "pal-net.h"
 #include "pal-nickname.h"
 #include "pal-online-ui.h"
+#include "pal-campaign.h"
+#include "pal-pause.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -189,6 +191,10 @@ int __wrap_recomp_menu_take_click(float *x, float *y)
     if (HLE_MEM32(CURRENT_LEVEL) == 0 && previous_input_menu == host_menu() &&
         !pal_online_host_modal_active() && pal_online_room_bar_click(370.f, 16.f, px, py))
         return 0;
+    if (HLE_MEM32(CURRENT_LEVEL) != 0 && pal_pause_menu_open() && !pal_nickname_editing() &&
+        !pal_online_lobby_settings_active() && pal_net_role() == 1 &&
+        pal_online_room_bar_click(370.f, 16.f, px, py))
+        return 0;
     return 1;
 }
 
@@ -235,6 +241,7 @@ void pal_menu_host_ready(void)
     host_choice = HOST_IDLE;
 
     /* Resume the verified stock New Game callback, not a synthetic menu confirm. */
+    pal_session_publish_start(1u);
     const struct recomp_cpu saved = g_cpu;
     g_esp -= 4;
     HLE_MEM32(g_esp) = PAL_ROW_CALLBACK_RETURN;
@@ -438,6 +445,8 @@ void __wrap_hle_CITH_LoadMenuUpdate(void)
                 if (pal_lobby_has_session()) {
                     if (host_modal_is_load) {
                         host_choice = HOST_IDLE;
+                        pal_campaign_publish();
+                        pal_session_publish_start(2u);
                         g_eax = 1;
                         return;
                     }
@@ -461,6 +470,8 @@ void __wrap_hle_CITH_LoadMenuUpdate(void)
     if (host_choice == HOST_WAIT_LOAD) pal_session_poll_attachment();
     if (host_choice == HOST_ACCEPT_LOAD) {
         host_choice = HOST_IDLE;
+        pal_campaign_publish();
+        pal_session_publish_start(2u);
         g_eax = 1;
     } else if (host_choice == HOST_WAIT_LOAD) {
         /* Result 0 keeps the stock front end in its Load state. */
@@ -509,7 +520,7 @@ void __wrap_hle_CITH_MenuHandleInput(void)
     }
     const char *role = getenv("CITH_SESSION_SLOT");
     if (root_menu && role && !strcmp(role, "2") && pal_lobby_has_session() &&
-        HLE_MEM32(EXIT_STATE) == 0) {
+        HLE_MEM32(EXIT_STATE) == 0 && !pal_session_guest_frontend_entering()) {
         close_profile();
         close_address();
         if (pal_online_browser_active()) pal_online_browser_close();

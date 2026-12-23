@@ -401,6 +401,8 @@ static int frontend_click(uint32_t menu)
     int main_menu = table && menu == table;
     int start = table && menu == table + 0x34;
     int options = table && menu == table + 0x68;
+    if (hle_var_CITH_CurrentLevel && HLE_MEM32(hle_var_CITH_CurrentLevel) == 0)
+        HLE_MEM32(CITH_VA_00262BD8 + 4u) = 0u;
     int sound = table && menu == table + 0xd0;
     int display = cith_display_menu_is_active(menu);
     int language = cith_language_menu_is_active(menu);
@@ -554,6 +556,8 @@ HLE_EXPORT(CITH_MenuHandleInput)
         input = saved;
         return;
     }
+    if (hle_var_CITH_CurrentLevel && HLE_MEM32(hle_var_CITH_CurrentLevel) == 0)
+        HLE_MEM32(CITH_VA_00262BD8 + 4u) = 0u;
     int sound = table && menu == table + 0xd0;
     int display_panel = cith_display_panel_is_active(menu);
     input = menu_keys(menu, &previous);
@@ -664,6 +668,8 @@ HLE_EXPORT(CITH_PauseMenuHandleInput)
     input = menu_keys(menu, &previous);
     uint32_t table = hle_var_CITH_PauseMenuTable ? HLE_MEM32(hle_var_CITH_PauseMenuTable) : 0;
     int options = table && menu == table + 0x9c;
+    if (hle_var_CITH_CurrentLevel && HLE_MEM32(hle_var_CITH_CurrentLevel) == 0)
+        HLE_MEM32(CITH_VA_00262BD8 + 4u) = 0u;
     int sound = table && menu == table + 0xd0;
     if (options && *(const uint8_t *)HLE_PTR(menu + 4) == 4) {
         uint32_t rows = HLE_MEM32(menu);
@@ -706,17 +712,24 @@ HLE_EXPORT(CITH_PauseMenuHandleInput)
 
 static void pause_confirmation(uint32_t menu, DesktopMenuInput *previous)
 {
-    int active = menu && HLE_MEM32(menu + 0x14) == 1;
+    uint32_t st = menu ? HLE_MEM32(menu + 0x14) : 0;
+    int active = (st == 1 || st == 2);
     input = menu_keys(active ? menu : 0, previous);
     input.cancel_wins = 1;
     recomp_menu_click_active(active ? menu : 0);
-    float x, y;
-    if (!active || !recomp_menu_take_click(&x, &y) || (input.pressed & RECOMP_MENU_ESCAPE) ||
-        y < 400.0f / 480.0f || y >= 450.0f / 480.0f)
+    if (!active || (input.pressed & RECOMP_MENU_ESCAPE))
         return;
-    if (x >= 26.0f / 640.0f && x < 184.0f / 640.0f)
+    float x, y;
+    if (recomp_menu_take_right_click(&x, &y)) {
+        input.mouse_button = BUTTON_B;
+        return;
+    }
+    if (!recomp_menu_take_click(&x, &y) ||
+        y < 380.0f / 480.0f || y > 470.0f / 480.0f)
+        return;
+    if (x >= 16.0f / 640.0f && x < 260.0f / 640.0f)
         input.mouse_button = BUTTON_A;
-    else if (x >= 456.0f / 640.0f && x < 620.0f / 640.0f)
+    else if (x >= 380.0f / 640.0f && x < 630.0f / 640.0f)
         input.mouse_button = BUTTON_B;
 }
 
@@ -797,6 +810,8 @@ void __real_hle_CITH_InputButtonQuery(void)
 HLE_EXPORT(CITH_InputButtonQuery)
 #endif
 {
+    if (hle_var_CITH_CurrentLevel && HLE_MEM32(hle_var_CITH_CurrentLevel) == 0)
+        HLE_MEM32(CITH_VA_00262BD8 + 4u) = 0u;
     if (HLE_ARG(0) == 0 && HLE_ARG(2) == 2) {
         uint32_t mask = HLE_ARG(1);
         uint32_t caller = HLE_MEM32(g_esp);

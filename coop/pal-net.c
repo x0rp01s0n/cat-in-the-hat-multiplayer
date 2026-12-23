@@ -149,6 +149,7 @@ static const PalChannel CHANNELS[] = {
     {70, 1, false, ROUTE_DIRECT,    "xbox.boss.crate",      NULL,                 28,     -1},
     {72, 1, false, ROUTE_DIRECT,    "xbox.dialogue",        NULL,                 532,    -1},
     {73, 1, false, ROUTE_DIRECT,    "xbox.boss.reward",     NULL,                 60,     -1},
+    {74, 1, false, ROUTE_DIRECT,    "xbox.start",           NULL,                 24,     -1},
 
     /* Guest-owned channels */
     {21, 2, false, ROUTE_SEAT_REPORT, "clock.guest",            NULL,                 360460, -1},
@@ -2415,6 +2416,11 @@ void pal_net_stop_session(void)
     net.guest_rx = NULL;
     net.guest_rx_len = net.guest_rx_cap = 0;
     clear_session_state_locked();
+    pal_store_delete_no_notify(SESSION_DIR "/peer-connected");
+    pal_store_delete_no_notify(SESSION_DIR "/p1.location");
+    pal_store_delete_no_notify(SESSION_DIR "/xbox.pause");
+    pal_store_delete_no_notify(SESSION_DIR "/xbox.start");
+    pal_store_delete_no_notify(SESSION_DIR "/xbox.leave");
     net.role = 0;
     net.seat = 0;
     net.stop_requested = false;
@@ -3574,9 +3580,26 @@ void pal_net_shutdown(void)
 void pal_net_leave_to_menu(void)
 {
     if (!net.lobby_enabled) return;
-    if (net.role != 0 || net.running || net.attached || net.thread_running) {
+    net_lock_init();
+    net_lock();
+    const bool active = (net.role != 0 || net.running || net.attached || net.thread_running);
+    if (net.role == 1 && net.running) {
+        for (int i = 0; i < PAL_CAPACITY; ++i) {
+            if (net.peers[i].used && net.peers[i].handshake_done) {
+                (void)send_frame_peer(&net.peers[i], OP_HOST_CLOSED, NULL, 0);
+            }
+        }
+        cn_flush_host_close_locked();
+    }
+    net_unlock();
+    if (active) {
         pal_store_delete_no_notify(LOBBY_DIR "/accept");
         pal_net_stop_session();
+        pal_store_delete_no_notify(SESSION_DIR "/peer-connected");
+        pal_store_delete_no_notify(SESSION_DIR "/p1.location");
+        pal_store_delete_no_notify(SESSION_DIR "/xbox.pause");
+        pal_store_delete_no_notify(SESSION_DIR "/xbox.start");
+        pal_store_delete_no_notify(SESSION_DIR "/xbox.leave");
         lobby_write_idle_profile();
         lobby_write_view("Co-op", false);
     }

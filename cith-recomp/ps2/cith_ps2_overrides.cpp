@@ -845,6 +845,10 @@ namespace
     std::vector<HookQuinnFrame> g_quinnCutsceneFrames;
     std::vector<HookQuinnFrame> g_quinnUpdateFrames;
     std::vector<HookExitStateFrame> g_pauseQuitFrames;
+    uint32_t g_pauseQuitMouseBtn = 0u;
+    uint32_t g_pauseQuitLastMenuVa = 0u;
+    uint32_t g_pauseQuitLastLeftGen = 0u;
+    uint32_t g_pauseQuitLastRightGen = 0u;
     std::vector<uint32_t> g_lvlExitCtrlFrames;
     std::vector<uint32_t> g_weaponFireFrames;
     std::vector<HookPickupCollisionFrame> g_pickupColFrames;
@@ -1736,6 +1740,7 @@ namespace
         if (g_hostChoice != HostChoice::WaitNew)
             return;
         g_hostChoice = HostChoice::Idle;
+        cith::coopPublishFrontendStart(1u);
         if (kVa_FRONTEND_NewGameClick != 0u)
             callGuest4(*runtime, kVa_FRONTEND_NewGameClick, 0u);
     }
@@ -4053,6 +4058,13 @@ namespace
     void syncUiContextFlags(uint8_t *rdram)
     {
         const uint32_t curLvl = (kVa_MAIN_uCurLevel != 0u) ? rd32(rdram, kVa_MAIN_uCurLevel) : 0u;
+        if (curLvl == 0u)
+        {
+            if (kVa_DO_DEMO != 0u)
+                wr32(rdram, kVa_DO_DEMO, 0u);
+            if (kVa_PADCAPTURE_uStatus != 0u)
+                wr32(rdram, kVa_PADCAPTURE_uStatus + 4u, 0u);
+        }
         if (curLvl >= 1u)
             cith::bridge().inFrontend.store(false, std::memory_order_relaxed);
 
@@ -5187,7 +5199,7 @@ namespace
             {
                 if (pal_host_pause_visible())
                 {
-                    const float bannerY = pal_pause_menu_open() ? 400.0f : 228.0f;
+                    const float bannerY = pal_pause_menu_open() ? (kPalVideo ? 360.0f : 340.0f) : 228.0f;
                     queueBmpFontCentered(rdram, runtime, "Host paused the game", 320.0f, bannerY, 520.0f, 1.1f, 248u, 244u, 230u);
                 }
                 else if (const char *waitMsg = pal_boss_wait_message(); waitMsg && waitMsg[0] != '\0')
@@ -6580,6 +6592,13 @@ namespace
             {
                 ctx->r[2] = _mm_set_epi64x(0, pressed);
             }
+            else if (fr.isPauseQuit && g_pauseQuitMouseBtn != 0u && fr.btnMask == g_pauseQuitMouseBtn)
+            {
+                if (fr.btnMask == 0x40u && cith::stockSyncInterceptBonusPauseQuit(rdram))
+                    ctx->r[2] = _mm_set_epi64x(0, 0);
+                else
+                    ctx->r[2] = _mm_set_epi64x(0, 2);
+            }
             else if (fr.isPauseQuit && fr.btnMask == 0x40u && pressed != 0 &&
                      cith::stockSyncInterceptBonusPauseQuit(rdram))
             {
@@ -7083,6 +7102,49 @@ namespace
         {
             const uint32_t exitBefore = (kVa_LEVELEXIT_eExitState != 0u) ? rd32(rdram, kVa_LEVELEXIT_eExitState) : 0u;
             g_pauseQuitFrames.push_back({getRegU32(ctx, 31), exitBefore});
+            g_pauseQuitMouseBtn = 0u;
+            const uint32_t menuVa = getRegU32(ctx, 4);
+            const uint32_t state = (menuVa >= 0x00100000u && menuVa + 0x20u <= PS2_RAM_SIZE)
+                                       ? rd32(rdram, menuVa + 0x14u)
+                                       : 0u;
+            if (state != 0u && state != 3u && state != 4u)
+            {
+                cith::NativeMouseInput m{};
+                {
+                    std::lock_guard<std::mutex> lock(cith::bridge().uiMutex);
+                    m = cith::bridge().mouse;
+                }
+                const bool changed = (menuVa != g_pauseQuitLastMenuVa);
+                g_pauseQuitLastMenuVa = menuVa;
+                const bool lClick = !changed && m.inViewport && (m.leftClickGen != g_pauseQuitLastLeftGen);
+                const bool rClick = !changed && m.inViewport && (m.rightClickGen != g_pauseQuitLastRightGen);
+                g_pauseQuitLastLeftGen = m.leftClickGen;
+                g_pauseQuitLastRightGen = m.rightClickGen;
+                if (rClick)
+                {
+                    g_pauseQuitMouseBtn = 0x10u; // Triangle / No
+                }
+                else if (lClick)
+                {
+                    const auto &sel = g_menuCore.footer_select;
+                    const auto &bck = g_menuCore.footer_back;
+                    if (sel.valid && m.uiX >= sel.x0 && m.uiX <= sel.x1 && m.uiY >= sel.y0 && m.uiY <= sel.y1)
+                        g_pauseQuitMouseBtn = 0x40u;
+                    else if (bck.valid && m.uiX >= bck.x0 && m.uiX <= bck.x1 && m.uiY >= bck.y0 && m.uiY <= bck.y1)
+                        g_pauseQuitMouseBtn = 0x10u;
+                    else if (m.uiY >= 360.0f && m.uiY <= 475.0f)
+                    {
+                        if (m.uiX >= 12.0f && m.uiX <= 280.0f)
+                            g_pauseQuitMouseBtn = 0x40u; // Cross / Yes
+                        else if (m.uiX >= 360.0f && m.uiX <= 630.0f)
+                            g_pauseQuitMouseBtn = 0x10u; // Triangle / No
+                    }
+                }
+            }
+            else
+            {
+                g_pauseQuitLastMenuVa = 0u;
+            }
         }
         if (g_orig_PAUSEMENU_QuitHandler)
             g_orig_PAUSEMENU_QuitHandler(rdram, ctx, runtime);
@@ -7090,6 +7152,7 @@ namespace
         {
             const HookExitStateFrame fr = g_pauseQuitFrames.back();
             g_pauseQuitFrames.pop_back();
+            g_pauseQuitMouseBtn = 0u;
             cith::stockSyncOnPauseQuitCheck(rdram, fr.exitBefore);
         }
     }
@@ -7746,6 +7809,8 @@ namespace
         {
             g_feLoadClickFrames.pop_back();
             cith::stockSyncPublishCampaignNow(rdram);
+            if (pal_net_role() == 1)
+                cith::coopPublishFrontendStart(2u);
         }
     }
 
@@ -7753,6 +7818,10 @@ namespace
     {
         if (ctx->pc == kVa_FRONTEND_HandleMenu)
         {
+            if (kVa_DO_DEMO != 0u)
+                wr32(rdram, kVa_DO_DEMO, 0u);
+            if (kVa_PADCAPTURE_uStatus != 0u)
+                wr32(rdram, kVa_PADCAPTURE_uStatus + 4u, 0u);
             const uint32_t menuVa = getRegU32(ctx, 4);
             if (g_feMainMenuVa != 0u && runtime)
                 cith::coopPollSessionAttachment(rdram, runtime);
@@ -7769,7 +7838,8 @@ namespace
 
             // Guest attached in lobby: show shared Connected Lobby modal until host enters a level or guest disconnects
             if (cith::coopRole() == 2 && pal_lobby_has_session() &&
-                (kVa_LEVELEXIT_eExitState == 0u || rd32(rdram, kVa_LEVELEXIT_eExitState) == 0u))
+                (kVa_LEVELEXIT_eExitState == 0u || rd32(rdram, kVa_LEVELEXIT_eExitState) == 0u) &&
+                !cith::coopGuestFrontendEntering())
             {
                 closeProfileEditor();
                 closeAddressEditor();
@@ -8001,6 +8071,10 @@ namespace
     {
         if (ctx->pc == kVa_FRONTEND_Render && runtime)
         {
+            if (kVa_DO_DEMO != 0u)
+                wr32(rdram, kVa_DO_DEMO, 0u);
+            if (kVa_PADCAPTURE_uStatus != 0u)
+                wr32(rdram, kVa_PADCAPTURE_uStatus + 4u, 0u);
             g_frontendRenderedThisFrame = true;
             cith::bridge().inFmv.store(false, std::memory_order_relaxed);
             cith::bridge().inFrontend.store(true, std::memory_order_relaxed);

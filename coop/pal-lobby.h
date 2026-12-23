@@ -11,6 +11,9 @@ void pal_lobby_on_frontend_menu(void);
 /* Returns the new role once; subsequent calls return zero. */
 int pal_lobby_poll_session(void);
 void pal_session_poll_attachment(void);
+void pal_session_publish_start(unsigned mode);
+bool pal_session_guest_frontend_entering(void);
+unsigned pal_session_guest_start_mode(void);
 void pal_lobby_action(enum PalLobbyAction action, unsigned index);
 bool pal_lobby_request(const char *command, const char *optimistic_status);
 const char *pal_lobby_status(void);

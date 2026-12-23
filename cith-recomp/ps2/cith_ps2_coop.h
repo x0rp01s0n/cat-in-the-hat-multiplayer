@@ -22,6 +22,9 @@ namespace cith
     void coopSetHostReadyCallback(HostReadyCallback cb);
     int coopPollSessionAttachment(uint8_t *rdram, PS2Runtime *runtime);
     void coopLeaveToMenu();
+    void coopPublishFrontendStart(uint32_t mode);
+    bool coopGuestFrontendEntering();
+    uint32_t coopGuestStartMode();
 
     // Win32-compatible modal text input bridge for shared coop/pal-nickname.c & coop/pal-join-address.c
     void coopSetTextInputState(uint32_t menuKeys, bool ctrlDown, bool shiftDown, bool tabDown, const char *clipboard);

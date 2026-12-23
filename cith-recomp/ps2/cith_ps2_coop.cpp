@@ -16,6 +16,7 @@ extern "C" {
 #include "pal-menu-paint.h"
 #include "pal-motion.h"
 #include "pal-net.h"
+#include "pal-online-ui.h"
 #include "pal-pause.h"
 #include "pal-platform.h"
 #include "pal-player-stock.h"
@@ -135,9 +136,14 @@ namespace cith
         bool g_hostStartedInLevel = false;
         uint64_t g_guestNextLocReadMs = 0u;
         uint64_t g_guestCampaignDeadlineMs = 0u;
+        uint64_t g_guestStartDeadlineMs = 0u;
         uint64_t g_guestTitleRetryAtMs = 0u;
         uint32_t g_guestAppliedLevel = 0u;
         uint32_t g_guestAppliedRoom = 0u;
+        uint32_t g_startSeqSent = 0u;
+        uint32_t g_guestStartSeq = 0u;
+        uint32_t g_guestStartMode = 0u;
+        bool g_guestFrontendEntering = false;
 
         // Per-frame Cat pose capture & render tracking (matches coop/pal-player-stock.c 1:1)
         bool g_capturingLocalPlayer = false;
@@ -646,9 +652,14 @@ namespace cith
                 g_hostStartedInLevel = false;
                 g_guestNextLocReadMs = 0u;
                 g_guestCampaignDeadlineMs = 0u;
+                g_guestStartDeadlineMs = 0u;
                 g_guestTitleRetryAtMs = 0u;
                 g_guestAppliedLevel = 0u;
                 g_guestAppliedRoom = 0u;
+                g_startSeqSent = 0u;
+                g_guestStartSeq = 0u;
+                g_guestStartMode = 0u;
+                g_guestFrontendEntering = false;
                 g_peerWaitStartMs = 0u;
                 g_reviveHintPending = false;
                 stockSyncResetSession();
@@ -717,6 +728,13 @@ namespace cith
                 }
                 if (publishNow)
                 {
+                    if ((curLvl == kHouseLevel && kVa_HUB_State != 0u && rd32(rdram, kVa_HUB_State) >= 10u) ||
+                        curLvl >= 3u)
+                    {
+                        char startPath[512];
+                        std::snprintf(startPath, sizeof(startPath), "%s/xbox.start", dir);
+                        pal_unlink_file(startPath);
+                    }
                     const uint32_t curLvl = pubLvl, curRoom = pubRoom;
                     if (curLvl != g_publishedLevel || curRoom != g_publishedRoom)
                     {
@@ -802,6 +820,48 @@ namespace cith
                         g_guestCampaignDeadlineMs = nowMs + 750u;
                     if (nowMs < g_guestCampaignDeadlineMs)
                         return;
+                }
+                if (curLvl != 0u)
+                {
+                    g_guestFrontendEntering = false;
+                    if (g_guestStartMode == 1u &&
+                        (curLvl >= 3u || (kVa_HUB_State != 0u && rd32(rdram, kVa_HUB_State) >= 10u)))
+                        g_guestStartMode = 0u;
+                }
+                if (curLvl == 0u && g_guestFrontendEntering)
+                    return;
+                if (curLvl == 0u && exitState == 0u)
+                {
+                    char startPath[512];
+                    std::snprintf(startPath, sizeof(startPath), "%s/xbox.start", dir);
+                    if (PalFile *sf = pal_fopen(startPath, "r"))
+                    {
+                        char sbuf[32]{};
+                        const bool sread = pal_fgets(sbuf, sizeof(sbuf), sf) != nullptr;
+                        pal_fclose(sf);
+                        unsigned sseq = 0u, smode = 0u;
+                        if (sread && std::sscanf(sbuf, "CITHXSTART1 %u %u", &sseq, &smode) == 2 &&
+                            sseq > g_guestStartSeq && (smode == 1u || smode == 2u))
+                        {
+                            if (smode == 2u && !stockSyncCampaignReady())
+                            {
+                                if (g_guestStartDeadlineMs == 0u)
+                                    g_guestStartDeadlineMs = nowMs + 750u;
+                                if (nowMs < g_guestStartDeadlineMs)
+                                    return;
+                            }
+                            if (g_eeRuntime && g_eeCallGuest4 && kVa_FRONTEND_NewGameClick != 0u)
+                            {
+                                pal_online_guest_lobby_close();
+                                g_guestStartSeq = sseq;
+                                g_guestStartMode = smode;
+                                g_guestFrontendEntering = true;
+                                g_guestStartDeadlineMs = 0u;
+                                g_eeCallGuest4(*g_eeRuntime, kVa_FRONTEND_NewGameClick, 0u, 0u, 0u, 0u);
+                                return;
+                            }
+                        }
+                    }
                 }
                 if (curLvl != 0u)
                     g_guestTitleRetryAtMs = 0u;
@@ -1269,6 +1329,9 @@ namespace cith
             return;
         pal_lobby_on_frontend_menu();
         g_coopEnteredGameplay = false;
+        g_guestFrontendEntering = false;
+        g_guestStartMode = 0u;
+        g_guestStartDeadlineMs = 0u;
         g_bodyDraws.visible = 0u;
         g_bodyDraws.hats = 0u;
         g_bodyDraws.traversalVisible = 0u;
@@ -1279,10 +1342,45 @@ namespace cith
         stockSyncResetSession();
     }
 
+    void coopPublishFrontendStart(uint32_t mode)
+    {
+        if (!g_coopInited || pal_net_role() != 1 || (mode != 1u && mode != 2u))
+            return;
+        const char *dir = std::getenv("CITH_SESSION_DIR");
+        if (!dir || !dir[0])
+            return;
+        const uint32_t seq = ++g_startSeqSent;
+        char tmpPath[512], dstPath[512];
+        std::snprintf(tmpPath, sizeof(tmpPath), "%s/xbox.start.tmp", dir);
+        std::snprintf(dstPath, sizeof(dstPath), "%s/xbox.start", dir);
+        if (PalFile *f = pal_fopen(tmpPath, "wb"))
+        {
+            const bool ok = pal_fprintf(f, "CITHXSTART1 %u %u\n", seq, mode) > 0;
+            if (pal_fclose(f) == 0 && ok)
+                (void)pal_replace_file(tmpPath, dstPath);
+        }
+    }
+
+    bool coopGuestFrontendEntering()
+    {
+        return g_guestFrontendEntering;
+    }
+
+    uint32_t coopGuestStartMode()
+    {
+        return g_guestStartMode;
+    }
+
     int coopPollSessionAttachment(uint8_t *rdram, PS2Runtime *runtime)
     {
         if (!g_coopInited)
             coopInit();
+        const uint32_t curLvl = (rdram && kVa_MAIN_uCurLevel != 0u) ? rd32(rdram, kVa_MAIN_uCurLevel) : 0u;
+        if (curLvl == 0u && g_coopEnteredGameplay)
+        {
+            coopLeaveToMenu();
+            return 0;
+        }
         pal_net_lobby_tick();
         const int attachedRole = pal_lobby_poll_session();
         if (attachedRole == 1 && g_hostReadyCb && rdram && runtime)

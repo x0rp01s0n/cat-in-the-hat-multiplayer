@@ -2,6 +2,7 @@
 #include "pal-latejoin.h"
 #include "pal-bonus-sync.h"
 #include "pal-campaign.h"
+#include "pal-lobby.h"
 #include "hle.h"
 
 #include <stdbool.h>
@@ -76,7 +77,8 @@ static bool has_room_entry(unsigned room)
 HLE_EXPORT(CITH_PalLoadCatalog)
 {
     HLE_CALL_ORIGINAL(CITH_PalLoadCatalog);
-    if (HLE_MEM32(g_esp) == LOAD_CATALOG_RETURN && HLE_MEM32(CURRENT_LEVEL) == HOUSE)
+    if (HLE_MEM32(g_esp) == LOAD_CATALOG_RETURN && HLE_MEM32(CURRENT_LEVEL) == HOUSE &&
+        pal_session_guest_start_mode() != 1u)
         pal_campaign_receive();
     if (!direct_level || HLE_MEM32(g_esp) != LOAD_CATALOG_RETURN || HLE_MEM32(EXIT_STATE) != LOAD_REQUESTED_LEVEL)
         return;

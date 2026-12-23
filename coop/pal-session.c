@@ -28,6 +28,9 @@
 #include "pal-menu.h"
 #include "pal-net.h"
 #include "pal-object-qa.h"
+#ifdef CITH_PAL_NATIVE_NET
+#include "pal-online-ui.h"
+#endif
 #include "pal-pause-nickname.h"
 #include "pal-platform-trace.h"
 #include "pal-pause.h"
@@ -113,6 +116,11 @@ static unsigned sent, consumed, confirmed_portal_visit;
 static uint32_t published_level, published_room;
 static bool reported_block, reported_clock;
 static bool host_location_seen, host_started_in_level, lobby_guest;
+static bool entered_gameplay;
+static char start_path[PATH_MAX], start_tmp[PATH_MAX];
+static unsigned start_seq_sent, guest_start_seq, guest_start_mode;
+static bool guest_frontend_entering;
+static uint64_t poll_start_deadline;
 static unsigned house_follow_node, reported_route;
 static PalHouseDirection routing_direction;
 static HouseFrame house_frame;
@@ -163,6 +171,10 @@ void __real_sub_0011EE30(void);
 void __real_hle_HUB_UpdateStates(void);
 HLE_IMPORT_VAR(CITH_DialogueState);
 HLE_IMPORT_VAR(CITH_ActivePad);
+#ifdef CITH_PAL_NATIVE_NET
+HLE_IMPORT_VAR(CITH_PadAwaitingStart);
+void CITH_SUB_0014B280(void);
+#endif
 int cith_house_fish_dialogue(void);
 void cith_sound_settings_tick(int editing);
 static uint64_t milliseconds(void);
@@ -184,6 +196,10 @@ static void reset_session_state(void)
     slot = -1;
     location[0] = location_tmp[0] = peer_connected[0] = 0;
     house_pose[0] = house_pose_tmp[0] = 0;
+    start_path[0] = start_tmp[0] = 0;
+    start_seq_sent = guest_start_seq = guest_start_mode = 0;
+    guest_frontend_entering = entered_gameplay = false;
+    poll_start_deadline = 0;
     pause_path[0] = pause_tmp[0] = 0;
     pause_published = -1;
     sent = consumed = confirmed_portal_visit = 0;
@@ -222,7 +238,8 @@ static int session_slot(void)
         if ((strcmp(role, "1") == 0 || strcmp(role, "2") == 0) &&
             file_path(location, dir, "p1.location") && file_path(location_tmp, dir, "p1.location.xbox") &&
             file_path(peer_connected, dir, "peer-connected") && file_path(house_pose, dir, "hub.pose") &&
-            file_path(house_pose_tmp, dir, "hub.pose.xbox"))
+            file_path(house_pose_tmp, dir, "hub.pose.xbox") &&
+            file_path(start_path, dir, "xbox.start") && file_path(start_tmp, dir, "xbox.start.xbox"))
             slot = role[0] - '0';
         else slot = 0;
     }
@@ -481,7 +498,8 @@ HLE_EXPORT(CITH_PauseMenuTick)
         g_esp = stack;
     }
     const int active_role = session_slot();
-    if ((local || (active_role == HOST && HLE_MEM32(CURRENT_LEVEL))) && HLE_MEM32(EXIT_STATE) == EXIT_TO_MENU) {
+    if (active_role != 0 && HLE_MEM32(CURRENT_LEVEL) != 0) entered_gameplay = true;
+    if (active_role != 0 && HLE_MEM32(CURRENT_LEVEL) != 0 && HLE_MEM32(EXIT_STATE) == EXIT_TO_MENU) {
         /* Stock committed Exit to Menu. Leave the round without closing the title. */
         const char *dir = getenv("CITH_SESSION_DIR");
         char path[PATH_MAX];
@@ -489,6 +507,15 @@ HLE_EXPORT(CITH_PauseMenuTick)
             PalFile *marker = pal_fopen(path, "w");
             if (marker) pal_fclose(marker);
         }
+#ifdef CITH_PAL_NATIVE_NET
+        entered_gameplay = false;
+        lobby_guest = false;
+        guest_frontend_entering = false;
+        guest_start_mode = 0;
+        consumed = 0;
+        host_paused = false;
+        pal_lobby_on_frontend_menu();
+#endif
     }
     if (active_role != HOST || !pause_paths()) return;
     const bool paused = HLE_MEM32(CURRENT_LEVEL) && level_ready() && pal_pause_menu_open();
@@ -941,6 +968,7 @@ static void publish_location(uint32_t level, uint32_t room)
     if (level != PAL_HOUSE) {
         confirmed_portal_visit = 0;
         pal_unlink_file(house_pose);
+        if (start_path[0]) pal_unlink_file(start_path);
         reported_house = false;
     }
 }
@@ -973,21 +1001,106 @@ static HostLocation read_host_location(void)
     return (HostLocation){seq, level, room};
 }
 
+void pal_session_publish_start(unsigned mode)
+{
+    if (session_slot() != HOST || !start_path[0] || !start_tmp[0] || (mode != 1u && mode != 2u))
+        return;
+    const unsigned seq = ++start_seq_sent;
+    PalFile *file = pal_fopen(start_tmp, "wb");
+    if (!file) return;
+    const bool ok = pal_fprintf(file, "CITHXSTART1 %u %u\n", seq, mode) > 0;
+    if (pal_fclose(file) == 0 && ok)
+        (void)pal_replace_file(start_tmp, start_path);
+}
+
+bool pal_session_guest_frontend_entering(void)
+{
+    return guest_frontend_entering;
+}
+
+unsigned pal_session_guest_start_mode(void)
+{
+    return guest_start_mode;
+}
+
+static bool read_frontend_start(unsigned *out_seq, unsigned *out_mode)
+{
+    if (!start_path[0] || !pal_file_exists(peer_connected)) return false;
+    PalFile *file = pal_fopen(start_path, "r");
+    if (!file) return false;
+    char buf[32];
+    const bool read = pal_fgets(buf, sizeof buf, file) != NULL;
+    pal_fclose(file);
+    if (!read) return false;
+    unsigned seq = 0, mode = 0;
+    if (sscanf(buf, "CITHXSTART1 %u %u", &seq, &mode) != 2 || !seq || (mode != 1u && mode != 2u))
+        return false;
+    *out_seq = seq;
+    *out_mode = mode;
+    return true;
+}
+
 void pal_session_poll_attachment(void)
 {
+    if (HLE_MEM32(CURRENT_LEVEL) == 0 && entered_gameplay) {
+        entered_gameplay = false;
+        lobby_guest = false;
+        guest_frontend_entering = false;
+        guest_start_mode = 0;
+        consumed = 0;
+        host_paused = false;
+#ifdef CITH_PAL_NATIVE_NET
+        pal_lobby_on_frontend_menu();
+#endif
+        return;
+    }
     int role = pal_lobby_poll_session();
     poll_host_disconnect();
     const int current_slot = session_slot();
+    if (current_slot != 0 && HLE_MEM32(CURRENT_LEVEL) != 0) {
+        entered_gameplay = true;
+        guest_frontend_entering = false;
+        if (guest_start_mode == 1u &&
+            (HLE_MEM32(CURRENT_LEVEL) >= 3u || HLE_MEM32(HOUSE_STATE) >= HOUSE_WAITING))
+            guest_start_mode = 0u;
+    }
     poll_lobby_roster_notices(current_slot);
     if (role == HOST) pal_menu_host_ready();
     if (role == GUEST) lobby_guest = true;
     if (!lobby_guest || current_slot != GUEST) return;
     const uint32_t level = HLE_MEM32(CURRENT_LEVEL);
     if ((level && level != PAL_HOUSE) || !level_ready()) return;
+    if (!level && guest_frontend_entering) return;
     const uint64_t now = milliseconds();
     if (now && now < poll_next_read) return;
     poll_next_read = now + 50;
-    const bool campaign_ready = pal_campaign_receive();
+    const bool campaign_ready = (!level || guest_start_mode != 1u) ? pal_campaign_receive() : false;
+    if (!level) {
+        unsigned start_seq = 0, start_mode = 0;
+        if (read_frontend_start(&start_seq, &start_mode) && start_seq > guest_start_seq) {
+            if (start_mode == 2u && !campaign_ready && now) {
+                if (!poll_start_deadline) poll_start_deadline = now + 750;
+                if (now < poll_start_deadline) return;
+            }
+#ifdef CITH_PAL_NATIVE_NET
+            if (*(int8_t *)HLE_PTR(hle_var_CITH_ActivePad) == -1) {
+                *(int8_t *)HLE_PTR(hle_var_CITH_ActivePad) = 0;
+                HLE_MEM32(hle_var_CITH_PadAwaitingStart) = 0;
+            }
+            pal_online_guest_lobby_close();
+            guest_start_seq = start_seq;
+            guest_start_mode = start_mode;
+            guest_frontend_entering = true;
+            poll_start_deadline = 0;
+            const struct recomp_cpu saved = g_cpu;
+            g_esp -= 4;
+            HLE_MEM32(g_esp) = CITH_VA_0014920A;
+            CITH_SUB_0014B280();
+            g_cpu = saved;
+            return;
+#endif
+        }
+    }
     const HostLocation host = read_host_location();
     if (!level && host.sequence && !campaign_ready && now) {
         /* An older host can still be joined without the optional campaign record. */
@@ -1440,22 +1553,26 @@ static bool receive_house(HouseFrame *sample)
 void __wrap_sub_000CFA80(void)
 {
     spectator_targets = 0;
+    if (HLE_MEM32(CURRENT_LEVEL) == 0)
+        HLE_MEM32(PLAY_MODE + 4u) = 0u;
     pal_session_poll_attachment();
     const unsigned role = session_slot();
     if (role) pal_bonus_tick(role, level_ready(), milliseconds());
     uint32_t state = HLE_MEM32(HOUSE_STATE);
-    house_draw = session_slot() && HLE_MEM32(CURRENT_LEVEL) == PAL_HOUSE &&
-                 state >= HOUSE_WAITING && state <= HOUSE_CONFIRM && level_ready();
+    const bool in_house_ready = role && HLE_MEM32(CURRENT_LEVEL) == PAL_HOUSE && level_ready();
+    house_draw = in_house_ready && state >= HOUSE_WAITING && state <= HOUSE_CONFIRM;
     house_peer_frame = house_draw && role == GUEST && receive_house(&house_frame);
     house_follow_node = house_peer_frame && house_frame.follow_node <= PAL_HOUSE_NODE_COUNT ?
                         house_frame.follow_node : 0;
     if (house_follow_node && !reported_house_follow)
         fprintf(stderr, "CITH Co-op: following native House route\n");
     reported_house_follow = house_follow_node != 0;
-    if (house_draw && slot == HOST) {
+    if (in_house_ready && slot == HOST) {
+        if (state >= HOUSE_WAITING && start_path[0])
+            pal_unlink_file(start_path);
         static uint64_t next_campaign;
         const uint64_t now = milliseconds();
-        if (!now || now >= next_campaign || published_level != PAL_HOUSE) {
+        if (house_draw && (!now || now >= next_campaign || published_level != PAL_HOUSE)) {
             /* Keep this settled baseline separate from the live pickup and bonus journals. */
             pal_campaign_publish();
             next_campaign = now + 250;

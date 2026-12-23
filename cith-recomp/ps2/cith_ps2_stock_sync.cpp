@@ -941,11 +941,14 @@ namespace cith
         void syncPauseWire(uint8_t *rdram, int role, uint32_t curLvl)
         {
             g_localPauseOpen = (curLvl != 0u) && detectLocalPauseMenuOpen(rdram);
-            // Xbox pal-session.c:484: stock committed Exit to Menu (exit 6) from this Cat's pause, or the host left a
-            // level that way: leave the round without closing the title.
-            if ((g_localPauseOpen || (role == 1 && curLvl != 0u)) && kVa_LEVELEXIT_eExitState != 0u &&
+            // Xbox pal-session.c:484: stock committed Exit to Menu (exit 6) from pause (including while host paused).
+            if (role != 0 && curLvl != 0u && kVa_LEVELEXIT_eExitState != 0u &&
                 r32(rdram, kVa_LEVELEXIT_eExitState) == 6u)
+            {
                 writeAtomic("xbox.leave", "xbox.leave.tmp", "", 0u);
+                coopLeaveToMenu();
+                return;
+            }
             // Xbox pal-session.c: the host's pause counts only in a ready level, and is written when it changes.
             const bool ready = curLvl != 0u && levelReady(rdram);
             if (role == 1)
@@ -1517,7 +1520,7 @@ namespace cith
             return;
         const uint64_t nowMs = pal_monotonic_ms();
         pal_platform_poll(static_cast<unsigned>(role), 0u, 0u, updatePlatformClockMs(nowMs, role, 0u));
-        if (role != 2 || !sessionConnected())
+        if (role != 2 || !sessionConnected() || coopGuestStartMode() == 1u)
             return;
         if (!(!g_campaignReceived || (nowMs - g_lastCampaignPollMs >= 150u)))
             return;
@@ -1753,7 +1756,7 @@ namespace cith
                 {
                     pal_campaign_publish();
                 }
-                else if (role == 2 && sessionConnected())
+                else if (role == 2 && sessionConnected() && coopGuestStartMode() != 1u)
                 {
                     if (pal_campaign_receive())
                     {
@@ -2300,7 +2303,8 @@ namespace cith
         if (!rdram || kVa_MAIN_uCurLevel == 0u || kVa_LEVELEXIT_eExitState == 0u)
             return;
         const uint32_t curLvl = r32(rdram, kVa_MAIN_uCurLevel);
-        if (curLvl == kHouseLevel && currentRole() == 2 && sessionConnected() && pal_campaign_receive())
+        if (curLvl == kHouseLevel && currentRole() == 2 && sessionConnected() &&
+            coopGuestStartMode() != 1u && pal_campaign_receive())
         {
             g_campaignReceived = true;
             refreshGuestCampaignViews(rdram, runtime, true);
