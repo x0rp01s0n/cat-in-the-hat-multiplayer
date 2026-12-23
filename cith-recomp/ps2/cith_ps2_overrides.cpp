@@ -5111,7 +5111,7 @@ namespace
                                    pal_online_guest_lobby_active();
             fr.feLobbySummary = feRendered && inFrontend && !inFmv && !hostTransitioning && menuInteractive &&
                                 !fr.feProfileModal && !fr.feAddressModal && !fr.feBrowserModal &&
-                                !fr.feGuestLobbyModal &&
+                                !fr.feGuestLobbyModal && !pal_online_host_modal_active() &&
                                 g_feLobbyMenuVa != 0u && activeMenuVa == g_feLobbyMenuVa && pal_nickname_available();
             fr.feResultsBanner = false;
             fr.feHostModal = feRendered && inFrontend && !inFmv && !hostTransitioning && menuInteractive &&
@@ -5166,6 +5166,8 @@ namespace
                     pal_join_address_draw();
                 else if (fr.feBrowserModal)
                     pal_online_browser_draw();
+                else if (fr.feHostModal)
+                    pal_online_host_modal_draw();
                 else if (fr.loadProfileCard)
                 {
                     if (g_profileMenuVa == g_feStockLoadMenuVa && pal_nickname_editing())
@@ -5173,8 +5175,6 @@ namespace
                     else
                         pal_nickname_draw_host();
                 }
-                else if (fr.feHostModal)
-                    pal_online_host_modal_draw();
                 else if (fr.feGuestLobbyModal)
                     pal_online_guest_lobby_draw();
                 else if (fr.feLobbySummary)
@@ -7670,7 +7670,7 @@ namespace
                     g_hostChoice = HostChoice::Idle;
                 }
             }
-            g_loadProfileDrawPending = true;
+            g_loadProfileDrawPending = false;
             ctx->pc = getRegU32(ctx, 31);
             return;
         }

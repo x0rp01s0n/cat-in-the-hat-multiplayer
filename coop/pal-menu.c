@@ -214,12 +214,12 @@ void __wrap_hle_D3DDevice_Swap(void)
         HLE_MEM32(g_esp) = caller;
         CITH_SUB_000D5E90();
         g_cpu = cpu;
-        if (profile_menu == stock_load_menu && pal_nickname_editing())
+        if (pal_online_host_modal_active())
+            pal_online_host_modal_draw();
+        else if (profile_menu == stock_load_menu && pal_nickname_editing())
             pal_nickname_draw(PAL_PROFILE_X, PAL_PROFILE_Y, true);
         else
             pal_nickname_draw_host();
-        if (pal_online_host_modal_active())
-            pal_online_host_modal_draw();
         g_esp -= 4;
         HLE_MEM32(g_esp) = caller;
         __real_sub_00131400();
@@ -436,15 +436,23 @@ void __wrap_hle_CITH_LoadMenuUpdate(void)
             if (res > 0) {
                 pal_net_set_host_online_enabled(online);
                 if (pal_lobby_has_session()) {
-                    if (host_modal_is_load) host_choice = HOST_ACCEPT_LOAD;
-                    else { host_choice = HOST_WAIT_NEW; pal_menu_host_ready(); }
+                    if (host_modal_is_load) {
+                        host_choice = HOST_IDLE;
+                        g_eax = 1;
+                        return;
+                    }
+                    host_choice = HOST_WAIT_NEW;
+                    pal_menu_host_ready();
                 } else {
                     host_choice = host_modal_is_load ? HOST_WAIT_LOAD : HOST_WAIT_NEW;
                     if (pal_net_role() != 1) pal_lobby_action(PAL_LOBBY_HOST, 0);
                 }
-            } else {
-                host_choice = HOST_IDLE;
+                g_eax = 0;
+                return;
             }
+            host_choice = HOST_IDLE;
+            g_eax = 2;
+            return;
         }
         load_profile_draw_pending = true;
         g_eax = 0;
