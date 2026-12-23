@@ -1349,9 +1349,10 @@ namespace
 
         uint32_t vramAddr = 0u;
         uint32_t clutVramAddr = 0u;
+        constexpr uint32_t kBigTexVramAddr = kPalVideo ? 0x00096000u : 0x0008C000u;
         if (bigFlag)
         {
-            vramAddr = 0x00096000u;
+            vramAddr = kBigTexVramAddr;
             clutVramAddr = 0x000EF800u;
         }
         else if ((slot & 1u) != 0u)
@@ -1493,7 +1494,8 @@ namespace
 
                 // Bind this GS texture slot's tbp0 to its exact section material mask (prevents
                 // double-buffered section 1 prefetch from tinting section 0's white Cat face!).
-                const uint32_t tbp0 = isBig ? (0x00096000u >> 6)
+                const uint32_t bigTexVramAddr = kPalVideo ? 0x00096000u : 0x0008C000u;
+                const uint32_t tbp0 = isBig ? (bigTexVramAddr >> 6)
                                             : ((slot != 0u ? 0x000F0000u : 0x000F8000u) >> 6);
                 cith::coopOnVif1Mark(rt, tbp0);
             }
@@ -3168,7 +3170,7 @@ namespace
     void renderCornerWatermarks(uint8_t *rdram, PS2Runtime &rt)
     {
         constexpr float kScale = 0.44f;
-        constexpr int16_t kY = 456;
+        constexpr int16_t kY = kPalVideo ? 456 : 424;
         clearQueuedStringsPreserveFormat(rdram, rt);
         g_forcedStringPlacement = CithPs2TwoDPlacement::Left;
         queueCustomBmpFontText(rdram, &rt, CITH_AUTHOR_STRING, 14, kY, kScale, 210u, 205u, 198u, 105u);
@@ -5207,7 +5209,7 @@ namespace
                     std::snprintf(specBuf, sizeof(specBuf), "Spectating Player %u%s", seat,
                                   (targets & (targets - 1u)) ? "    ] [  Switch player" : "");
                     clearQueuedStringsPreserveFormat(rdram, *runtime);
-                    queueBmpFontLeft(rdram, runtime, specBuf, 24.0f, 455.0f, 560.0f, 0.76f, 255u, 255u, 255u);
+                    queueBmpFontLeft(rdram, runtime, specBuf, 24.0f, kPalVideo ? 455.0f : 423.0f, 560.0f, 0.76f, 255u, 255u, 255u);
                     flushQueuedStringsDirect(rdram, *runtime, CithPs2TwoDPlacement::Left);
                 }
             }

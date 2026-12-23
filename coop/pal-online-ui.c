@@ -1702,7 +1702,7 @@ bool pal_online_pw_prompt_click(float x, float y)
 
 /* ---- 5. Overhauled Server Browser Modal ------------------------------------------------- */
 
-static const Box kBrModal      = {42.f, 30.f, 556.f, 422.f};
+static const Box kBrModal      = {42.f, 30.f, 556.f, 418.f};
 static const Box kBrRefreshOn  = {374.f, 40.f, 88.f, 24.f};
 static const Box kBrRefreshOff = {494.f, 40.f, 88.f, 24.f};
 static const Box kBrDisable    = {468.f, 40.f, 114.f, 24.f};
