@@ -1474,8 +1474,7 @@ void __wrap_hle_CITH_InputButtonQuery(void)
 void __wrap_sub_00046070(void)
 {
     if (HLE_MEM32(g_esp) == CITH_VA_000D9EA5 &&
-        (pal_pause_cat_frozen() || pal_bonus_spectating() ||
-         pal_team_hold_cat(HLE_MEM32(CURRENT_LEVEL), HLE_MEM32(CURRENT_ROOM))))
+        (pal_pause_cat_frozen() || pal_bonus_spectating()))
         g_esp += 4;
     else __real_sub_00046070();
     /* Observe only the normal player step after collision, not the loader or portal request. */

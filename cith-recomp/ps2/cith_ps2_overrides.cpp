@@ -6415,8 +6415,7 @@ namespace
 
     void hook_ROCKET_CheckCollision(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        if (ctx->pc == kVa_ROCKET_CheckCollision &&
-            (cith::stockSyncCatInactive(rdram) || cith::stockSyncDownedCatFloats(rdram)))
+        if (ctx->pc == kVa_ROCKET_CheckCollision && cith::stockSyncCatInactive(rdram))
         {
             ctx->pc = getRegU32(ctx, 31);
             return;
