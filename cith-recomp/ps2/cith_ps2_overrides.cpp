@@ -7807,20 +7807,9 @@ namespace
             if (joinPicker && g_addressEditorActive)
                 pal_join_address_suspend();
 
-            // Click on Co-op Nickname summary card at (420, 366) opens Edit Profile
-            if (onLobbyField && !g_addressEditorActive && g_profileMenuVa == 0u && !joinPicker)
-            {
-                if (takeMpClickIn(menuVa, kLobbyNameX - static_cast<float>(PAL_NICKNAME_WIDTH) * 0.5f,
-                                  kLobbyNameY - static_cast<float>(PAL_NICKNAME_HEIGHT) * 0.5f,
-                                  kLobbyNameX + static_cast<float>(PAL_NICKNAME_WIDTH) * 0.5f, kLobbyNameY + 38.0f))
-                {
-                    openProfileEditor(menuVa, false);
-                    ctx->pc = getRegU32(ctx, 31);
-                    return;
-                }
-            }
-
-            if (handleFrontendProfileInput(menuVa, joinPicker, onLobbyField && !g_addressEditorActive))
+            if (handleFrontendProfileInput(menuVa, joinPicker,
+                                           onLobbyField && !g_addressEditorActive &&
+                                               !pal_online_browser_active() && !pal_online_host_modal_active()))
             {
                 ctx->pc = getRegU32(ctx, 31);
                 return;
@@ -7893,6 +7882,19 @@ namespace
                     closeAddressEditor();
                 ctx->pc = getRegU32(ctx, 31);
                 return;
+            }
+
+            // Click on Co-op Nickname summary card at (420, 366) opens Edit Profile (only when no modal is active)
+            if (onLobbyField && !g_addressEditorActive && g_profileMenuVa == 0u && !joinPicker)
+            {
+                if (takeMpClickIn(menuVa, kLobbyNameX - static_cast<float>(PAL_NICKNAME_WIDTH) * 0.5f,
+                                  kLobbyNameY - static_cast<float>(PAL_NICKNAME_HEIGHT) * 0.5f,
+                                  kLobbyNameX + static_cast<float>(PAL_NICKNAME_WIDTH) * 0.5f, kLobbyNameY + 38.0f))
+                {
+                    openProfileEditor(menuVa, false);
+                    ctx->pc = getRegU32(ctx, 31);
+                    return;
+                }
             }
 
             if (menuVa != 0u)

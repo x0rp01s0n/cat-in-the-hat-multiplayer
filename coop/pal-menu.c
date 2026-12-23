@@ -532,7 +532,9 @@ void __wrap_hle_CITH_MenuHandleInput(void)
                         pal_nickname_join_pending();
     if (address_editor && menu != lobby_menu()) close_address();
     if (picker && address_editor) pal_join_address_suspend();
-    if (profile_input(menu, picker, field && !address_editor)) return;
+    if (profile_input(menu, picker,
+                      field && !address_editor && !pal_online_browser_active() && !pal_online_host_modal_active()))
+        return;
     if (pal_online_host_modal_active()) {
         recomp_menu_click_active(HOST_MODAL_COOKIE);
         pal_online_host_modal_tick();
