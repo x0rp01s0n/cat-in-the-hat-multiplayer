@@ -427,6 +427,7 @@ namespace
     PS2Runtime::RecompiledFunction g_orig_BOSS_COOKER_UpdateStatePhase2Fire = nullptr;
     PS2Runtime::RecompiledFunction g_orig_BOSS_WEAPON_UpdatePlayerWeapon = nullptr;
     PS2Runtime::RecompiledFunction g_orig_BOSS_UpdateHealthContainer = nullptr;
+    PS2Runtime::RecompiledFunction g_orig_sceSifCallRpc = nullptr;
     thread_local bool g_inStockBossPhaseOrig = false;
     thread_local bool g_inStockSwapListsOrig = false;
 
@@ -1137,23 +1138,116 @@ namespace
         return getRegU32(&ctx, 2);
     }
 
+    struct ScopedBoolGuard
+    {
+        bool &flag;
+        bool prev;
+        explicit ScopedBoolGuard(bool &f, bool val = true) : flag(f), prev(f) { flag = val; }
+        ~ScopedBoolGuard() { flag = prev; }
+        ScopedBoolGuard(const ScopedBoolGuard &) = delete;
+        ScopedBoolGuard &operator=(const ScopedBoolGuard &) = delete;
+    };
+
     uint32_t callBossPhaseOrig(PS2Runtime &rt, uint32_t phase)
     {
-        const bool prev = g_inStockBossPhaseOrig;
-        g_inStockBossPhaseOrig = true;
-        const uint32_t ret = callOrigGuestLoop(rt, g_orig_BOSS_RequestState, kVa_BOSS_RequestState, phase);
-        g_inStockBossPhaseOrig = prev;
-        return ret;
+        ScopedBoolGuard guard(g_inStockBossPhaseOrig);
+        return callOrigGuestLoop(rt, g_orig_BOSS_RequestState, kVa_BOSS_RequestState, phase);
     }
 
     uint32_t callSwapListsOrig(PS2Runtime &rt, uint32_t actor, uint32_t fromList, uint32_t toList)
     {
-        const bool prev = g_inStockSwapListsOrig;
-        g_inStockSwapListsOrig = true;
-        const uint32_t ret = callOrigGuestLoop(rt, g_orig_ENTITYLINK_SwapBetweenLists, kVa_ENTITYLINK_SwapBetweenLists,
-                                               actor, fromList, toList);
-        g_inStockSwapListsOrig = prev;
-        return ret;
+        ScopedBoolGuard guard(g_inStockSwapListsOrig);
+        return callOrigGuestLoop(rt, g_orig_ENTITYLINK_SwapBetweenLists, kVa_ENTITYLINK_SwapBetweenLists,
+                                 actor, fromList, toList);
+    }
+
+    // ps2_syscalls::sceSifCallRpc dispatches non-zero endFunction via EeScheduler::invokeCurrent(),
+    // which throws EeDispatcherTransfer{}. Inside nested host-to-guest calls (e.g. callBossPhaseOrig
+    // -> BOSS_RequestState -> AUDIO_* -> SOUND_FlushIOPCommand -> SOUND_SIFTransfer), that unwinds
+    // out of SOUND_FlushIOPCommand before it clears the EE command queue and out of the host hook.
+    // Run the end-callback synchronously via callGuest4 instead when g_guestCallDepth > 0.
+    void hook_sceSifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!g_orig_sceSifCallRpc)
+            return;
+        if (g_guestCallDepth == 0u || !runtime)
+        {
+            g_orig_sceSifCallRpc(rdram, ctx, runtime);
+            return;
+        }
+
+        const uint32_t sp = getRegU32(ctx, 29);
+        const uint32_t sendSizeReg = getRegU32(ctx, 8);
+        const uint32_t recvBufReg  = getRegU32(ctx, 9);
+        const uint32_t recvSizeReg = getRegU32(ctx, 10);
+        const uint32_t endFnReg    = getRegU32(ctx, 11);
+        const uint32_t endParamReg = rd32(rdram, sp + 0x00u);
+
+        const uint32_t sendSizeStk = rd32(rdram, sp + 0x10u);
+        const uint32_t recvBufStk  = rd32(rdram, sp + 0x14u);
+        const uint32_t recvSizeStk = rd32(rdram, sp + 0x18u);
+        const uint32_t endFnStk    = rd32(rdram, sp + 0x1Cu);
+        const uint32_t endParamStk = rd32(rdram, sp + 0x20u);
+
+        const auto looksLikeGuestPtr = [](uint32_t v)
+        {
+            if (v == 0u)
+                return true;
+            const uint32_t norm = v & 0x1FFFFFFFu;
+            return norm >= 0x10000u && norm < PS2_RAM_SIZE;
+        };
+        const auto looksLikeSize = [](uint32_t v)
+        {
+            return v <= 0x02000000u;
+        };
+        const auto plausiblePack = [&](uint32_t sendSize, uint32_t recvBuf, uint32_t recvSize, uint32_t endFn)
+        {
+            return looksLikeSize(sendSize) &&
+                   looksLikeGuestPtr(recvBuf) &&
+                   looksLikeSize(recvSize) &&
+                   (endFn == 0u || looksLikeGuestPtr(endFn));
+        };
+
+        const bool regPlausible = plausiblePack(sendSizeReg, recvBufReg, recvSizeReg, endFnReg);
+        const bool stkPlausible = plausiblePack(sendSizeStk, recvBufStk, recvSizeStk, endFnStk);
+        bool useReg = true;
+        if (!regPlausible && stkPlausible)
+        {
+            const bool regHasCb = endFnReg != 0u && looksLikeGuestPtr(endFnReg);
+            const bool stkHasCb = endFnStk != 0u && looksLikeGuestPtr(endFnStk);
+            if (!(regHasCb && !stkHasCb))
+                useReg = false;
+        }
+
+        const uint32_t savedEndFn = useReg ? endFnReg : endFnStk;
+        const uint32_t savedEndParam = useReg ? endParamReg : endParamStk;
+        if (savedEndFn == 0u)
+        {
+            g_orig_sceSifCallRpc(rdram, ctx, runtime);
+            return;
+        }
+
+        const __m128i savedT3 = ctx->r[11];
+        if (useReg)
+            ctx->r[11] = _mm_setzero_si128();
+        else
+            wr32(rdram, sp + 0x1Cu, 0u);
+
+        g_orig_sceSifCallRpc(rdram, ctx, runtime);
+
+        if (useReg)
+            ctx->r[11] = savedT3;
+        else
+            wr32(rdram, sp + 0x1Cu, savedEndFn);
+
+        if (static_cast<int32_t>(getRegU32(ctx, 2)) == 0)
+        {
+            uint32_t cbFn = savedEndFn;
+            if (!runtime->hasFunction(cbFn) && cbFn >= 0x10000u && runtime->hasFunction(cbFn - 0x10000u))
+                cbFn -= 0x10000u;
+            if (runtime->hasFunction(cbFn))
+                callGuest4(*runtime, cbFn, savedEndParam);
+        }
     }
 
     // ---- Native BMPFONT Text Queuer (converts 0..255 Xbox RGBA -> PS2 0..128 GS MODULATE RGBA) ----
@@ -7823,6 +7917,7 @@ namespace
             if (kVa_PADCAPTURE_uStatus != 0u)
                 wr32(rdram, kVa_PADCAPTURE_uStatus + 4u, 0u);
             const uint32_t menuVa = getRegU32(ctx, 4);
+            const bool wasGuestLobbyActive = pal_online_guest_lobby_active();
             if (g_feMainMenuVa != 0u && runtime)
                 cith::coopPollSessionAttachment(rdram, runtime);
 
@@ -7863,6 +7958,10 @@ namespace
             if (pal_online_guest_lobby_active())
             {
                 pal_online_guest_lobby_close();
+                syncModalInputFlag();
+            }
+            else if (wasGuestLobbyActive)
+            {
                 syncModalInputFlag();
             }
 
@@ -8596,6 +8695,7 @@ namespace
         hookWrap(runtime, kVa_SAVEGAME_CalculatePercentageComplete, g_orig_SAVEGAME_CalculatePercentageComplete, hook_SAVEGAME_CalculatePercentageComplete);
         hookWrap(runtime, kVa_CAMERA_GenerateMatrix, g_orig_CAMERA_GenerateMatrix, hook_CAMERA_GenerateMatrix);
 
+        hookWrap(runtime, kVa_sceSifCallRpc, g_orig_sceSifCallRpc, hook_sceSifCallRpc);
         hookWrap(runtime, kVa_BOSS_Init, g_orig_BOSS_Init, hook_BOSS_Init);
         hookWrap(runtime, kVa_COMMS_QueueData, g_orig_COMMS_QueueData, hook_COMMS_QueueData);
         hookWrap(runtime, kVa_COMMS_Update, g_orig_COMMS_Update, hook_COMMS_Update);

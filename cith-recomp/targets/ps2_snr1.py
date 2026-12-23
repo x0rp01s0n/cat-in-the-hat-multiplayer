@@ -1136,6 +1136,8 @@ def emit_ps2_cith_headers(info: Ps2ElfInfo, out_dir: Path) -> Tuple[Path, Path]:
         "ROCKET_Lists",
         "HOOKLINE_pHeldHookLine",
         "HOOKLINE_pLiveList",
+        # Synchronous sceSifCallRpc end-callback dispatch during nested host-to-guest calls
+        "sceSifCallRpc",
     )
 
     frontend_names = (

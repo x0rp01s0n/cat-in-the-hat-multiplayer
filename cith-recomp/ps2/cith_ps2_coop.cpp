@@ -135,6 +135,7 @@ namespace cith
         bool g_hostLocationSeen = false;
         bool g_hostStartedInLevel = false;
         uint64_t g_guestNextLocReadMs = 0u;
+        uint64_t g_guestNextStartReadMs = 0u;
         uint64_t g_guestCampaignDeadlineMs = 0u;
         uint64_t g_guestStartDeadlineMs = 0u;
         uint64_t g_guestTitleRetryAtMs = 0u;
@@ -651,6 +652,7 @@ namespace cith
                 g_hostLocationSeen = false;
                 g_hostStartedInLevel = false;
                 g_guestNextLocReadMs = 0u;
+                g_guestNextStartReadMs = 0u;
                 g_guestCampaignDeadlineMs = 0u;
                 g_guestStartDeadlineMs = 0u;
                 g_guestTitleRetryAtMs = 0u;
@@ -776,11 +778,59 @@ namespace cith
                 if (!pal_file_exists(peerPath))
                 {
                     g_peerWaitStartMs = 0u;
+                    g_guestFrontendEntering = false;
+                    g_guestStartDeadlineMs = 0u;
+                    g_guestCampaignDeadlineMs = 0u;
                     if (curLvl == 0u)
                         stockSyncSetVisit(0u, 0u, 0u);
                     return;
                 }
                 const uint64_t nowMs = pal_monotonic_ms();
+                if (curLvl != 0u)
+                {
+                    g_guestFrontendEntering = false;
+                    if (g_guestStartMode == 1u &&
+                        (curLvl >= 3u || (kVa_HUB_State != 0u && rd32(rdram, kVa_HUB_State) >= 10u)))
+                        g_guestStartMode = 0u;
+                }
+                // Check xbox.start BEFORE opening p1.location: while the host plays the Frontend Cat
+                // walk-in animation, xbox.start exists and p1.location has not been written yet.
+                if (curLvl == 0u && g_guestFrontendEntering)
+                    return;
+                if (curLvl == 0u && exitState == 0u && nowMs >= g_guestNextStartReadMs)
+                {
+                    g_guestNextStartReadMs = nowMs + 50u;
+                    char startPath[512];
+                    std::snprintf(startPath, sizeof(startPath), "%s/xbox.start", dir);
+                    if (PalFile *sf = pal_fopen(startPath, "r"))
+                    {
+                        char sbuf[32]{};
+                        const bool sread = pal_fgets(sbuf, sizeof(sbuf), sf) != nullptr;
+                        pal_fclose(sf);
+                        unsigned sseq = 0u, smode = 0u;
+                        if (sread && std::sscanf(sbuf, "CITHXSTART1 %u %u", &sseq, &smode) == 2 &&
+                            sseq > g_guestStartSeq && (smode == 1u || smode == 2u))
+                        {
+                            if (smode == 2u && !stockSyncCampaignReady())
+                            {
+                                if (g_guestStartDeadlineMs == 0u)
+                                    g_guestStartDeadlineMs = nowMs + 750u;
+                                if (nowMs < g_guestStartDeadlineMs)
+                                    return;
+                            }
+                            if (g_eeRuntime && g_eeCallGuest4 && kVa_FRONTEND_NewGameClick != 0u)
+                            {
+                                pal_online_guest_lobby_close();
+                                g_guestStartSeq = sseq;
+                                g_guestStartMode = smode;
+                                g_guestFrontendEntering = true;
+                                g_guestStartDeadlineMs = 0u;
+                                g_eeCallGuest4(*g_eeRuntime, kVa_FRONTEND_NewGameClick, 0u, 0u, 0u, 0u);
+                                return;
+                            }
+                        }
+                    }
+                }
                 PalFile *f = pal_fopen(locPath, "r");
                 if (!f)
                     return;
@@ -820,48 +870,6 @@ namespace cith
                         g_guestCampaignDeadlineMs = nowMs + 750u;
                     if (nowMs < g_guestCampaignDeadlineMs)
                         return;
-                }
-                if (curLvl != 0u)
-                {
-                    g_guestFrontendEntering = false;
-                    if (g_guestStartMode == 1u &&
-                        (curLvl >= 3u || (kVa_HUB_State != 0u && rd32(rdram, kVa_HUB_State) >= 10u)))
-                        g_guestStartMode = 0u;
-                }
-                if (curLvl == 0u && g_guestFrontendEntering)
-                    return;
-                if (curLvl == 0u && exitState == 0u)
-                {
-                    char startPath[512];
-                    std::snprintf(startPath, sizeof(startPath), "%s/xbox.start", dir);
-                    if (PalFile *sf = pal_fopen(startPath, "r"))
-                    {
-                        char sbuf[32]{};
-                        const bool sread = pal_fgets(sbuf, sizeof(sbuf), sf) != nullptr;
-                        pal_fclose(sf);
-                        unsigned sseq = 0u, smode = 0u;
-                        if (sread && std::sscanf(sbuf, "CITHXSTART1 %u %u", &sseq, &smode) == 2 &&
-                            sseq > g_guestStartSeq && (smode == 1u || smode == 2u))
-                        {
-                            if (smode == 2u && !stockSyncCampaignReady())
-                            {
-                                if (g_guestStartDeadlineMs == 0u)
-                                    g_guestStartDeadlineMs = nowMs + 750u;
-                                if (nowMs < g_guestStartDeadlineMs)
-                                    return;
-                            }
-                            if (g_eeRuntime && g_eeCallGuest4 && kVa_FRONTEND_NewGameClick != 0u)
-                            {
-                                pal_online_guest_lobby_close();
-                                g_guestStartSeq = sseq;
-                                g_guestStartMode = smode;
-                                g_guestFrontendEntering = true;
-                                g_guestStartDeadlineMs = 0u;
-                                g_eeCallGuest4(*g_eeRuntime, kVa_FRONTEND_NewGameClick, 0u, 0u, 0u, 0u);
-                                return;
-                            }
-                        }
-                    }
                 }
                 if (curLvl != 0u)
                     g_guestTitleRetryAtMs = 0u;
